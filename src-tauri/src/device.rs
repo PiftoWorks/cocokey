@@ -13,14 +13,23 @@ use crate::definitions::Store;
 use crate::engine::{AutoMouse, AutoMouseRules, Engine, QmkAutoMouse, TapDance};
 use crate::keycode;
 use crate::pointer::{Target, TargetInfo};
+use crate::apps::{Gate, Running};
 use crate::protocol::{self, Combo, DeviceInfo, RawHid, VIAL_PROTOCOL_DYNAMIC};
 
+/// One round of the worker loop. A key that sends something to the PC (Raw
+/// Input sees it go down) is read in the next round.
 const POLL: Duration = Duration::from_millis(8);
+/// While the pointer rests, read the switch matrix about this often (every
+/// other round). Only keys that send nothing to the PC (MO, TG, OSL, tap
+/// dance holds) depend on this pace: a press seen by no read is lost. 16 ms
+/// still sees every press of about 20 ms or longer (quick taps take 40 ms and
+/// more), and halves the requests of the 8 ms pace (about 60 instead of 120 a
+/// second), which leaves the keyboard more time for its pointing device.
+const REST_POLL: Duration = Duration::from_millis(16);
 const IDLE: Duration = Duration::from_millis(60);
 const RECONNECT: Duration = Duration::from_millis(1500);
 const MAX_ERRORS: u32 = 5;
 const UNLOCK_CHECK: Duration = Duration::from_secs(2);
-const APP_CHECK: Duration = Duration::from_secs(2);
 /// While the keyboard's own pointing device is moving, read the switch matrix
 /// at most this often. Every request makes the keyboard stop and answer; at
 /// the normal pace (about 100 a second) that can make its built-in pointing
@@ -136,7 +145,10 @@ pub struct LiveState {
     pub source: &'static str,
     pub pressed: Vec<[u8; 2]>,
     pub auto_mouse: bool,
+    /// Not talking to the keyboard: paused by the user, or Vial / VIA is open.
     pub paused: bool,
+    /// Paused by the user (tray or settings menu).
+    pub user_paused: bool,
     pub notice: Option<String>,
 }
 
@@ -207,18 +219,21 @@ impl Connection {
         self.read_now = true;
     }
 
-    /// Read the matrix this round? Every round, except while the keyboard's
-    /// pointer is moving: then only every POINTER_POLL, or longer after slow
-    /// reads (SLOW_READ_SPACING) but never longer than POINTER_POLL_MAX. A key
-    /// going down (Raw Input) makes the next round read in any case. The
-    /// resting pace never changes. Rounds that come late never make up for the
+    /// Read the matrix this round? At rest every other round (REST_POLL; when
+    /// the rounds come late, every round), while the keyboard's pointer is
+    /// moving only every POINTER_POLL, or longer after slow reads
+    /// (SLOW_READ_SPACING) but never longer than POINTER_POLL_MAX. A key going
+    /// down (Raw Input) makes the next round read in any case. Slow reads never
+    /// slow the resting pace. Rounds that come late never make up for the
     /// reads they missed: the next read is counted from the last one done.
     fn matrix_due(&mut self, now: Instant) -> bool {
         let moving = self.last_pointer_move.is_some_and(|t| now.duration_since(t) < POINTER_REST);
         let wait = if moving {
             POINTER_POLL.max(self.last_read_took * SLOW_READ_SPACING).min(POINTER_POLL_MAX)
         } else {
-            Duration::ZERO
+            // Half a round less, so that a round a little early (sleep is not
+            // exact) does not push the read to the round after.
+            REST_POLL.saturating_sub(POLL / 2)
         };
         let read_now = std::mem::take(&mut self.read_now);
         if !read_now && self.last_matrix_read.is_some_and(|t| now.duration_since(t) < wait) {
@@ -374,13 +389,12 @@ struct Worker {
     last_attempt: Option<Instant>,
     last_state: Option<LiveState>,
     notice: Option<String>,
-    /// Configurator apps running right now (Vial / VIA).
-    running: crate::apps::Running,
+    /// Watches for Vial / VIA (and the user's choice to keep tracking anyway).
+    gate: Gate,
+    /// The configurators that counted in the previous round.
+    running: Running,
     /// A keyboard we are leaving alone because a configurator may be using it.
     held_back: Option<(u16, u16)>,
-    /// The user chose to keep tracking while a configurator is open.
-    ignore_configurators: bool,
-    last_app_check: Option<Instant>,
 }
 
 impl Worker {
@@ -407,10 +421,9 @@ impl Worker {
             last_attempt: None,
             last_state: None,
             notice: None,
-            running: Default::default(),
+            running: Running::default(),
             held_back: None,
-            ignore_configurators: false,
-            last_app_check: None,
+            gate: Gate::watch(),
         }
     }
 
@@ -420,7 +433,7 @@ impl Worker {
             if !self.handle_controls(now) {
                 return;
             }
-            self.check_configurator(now);
+            self.check_configurator();
             if self.conn.is_none() {
                 self.try_connect(now);
             }
@@ -445,14 +458,13 @@ impl Worker {
                         c.engine.reset();
                     }
                 }
+                // Close the keyboard while paused (nothing is sent at all), and
+                // start over cleanly after the user is done editing.
                 Ok(Control::SetPaused(p)) => {
                     self.paused = p;
-                    // Vial and the HUD talk over the same interface; start over
-                    // cleanly after the user is done editing.
-                    if !p {
-                        self.disconnect();
-                        self.last_attempt = None;
-                    }
+                    self.disconnect();
+                    self.last_attempt = None;
+                    let _ = self.app.emit("hud://paused", p);
                 }
                 Ok(Control::PointerMoved(dx, dy, dw)) => {
                     if let Some(c) = self.conn.as_mut() {
@@ -484,8 +496,7 @@ impl Worker {
                     }
                 }
                 Ok(Control::IgnoreConfigurators(on)) => {
-                    self.ignore_configurators = on;
-                    self.last_app_check = None;
+                    self.gate.set_ignore(on);
                     self.last_attempt = None;
                 }
                 Ok(Control::Select(path)) => {
@@ -504,31 +515,26 @@ impl Worker {
         self.conn.as_ref().is_some_and(|c| self.running.blocks(c.info.vial_protocol.is_some()))
     }
 
-    fn check_configurator(&mut self, now: Instant) {
-        if self.last_app_check.is_some_and(|t| now.duration_since(t) < APP_CHECK) {
-            return;
+    /// Every round: the watcher may have seen Vial / VIA open or close.
+    fn check_configurator(&mut self) {
+        let running = self.gate.running();
+        let before = std::mem::replace(&mut self.running, running);
+        match app_change(before, running, self.conn.as_ref().map(|c| c.info.vial_protocol.is_some())) {
+            AppChange::HoldBack => self.hold_back(),
+            AppChange::Reconnect => self.last_attempt = None,
+            AppChange::Nothing => {}
         }
-        self.last_app_check = Some(now);
-        let running = if self.ignore_configurators { Default::default() } else { crate::apps::configurators() };
-        if running == self.running {
-            return;
-        }
-        let before = self.running;
-        self.running = running;
-        match self.conn.as_ref().map(|c| c.info.vial_protocol.is_some()) {
-            // Released by the configurator: the keymap may have been edited meanwhile.
-            Some(vial) if before.blocks(vial) && !running.blocks(vial) => {
-                self.disconnect();
-                self.last_attempt = None;
-            }
-            Some(vial) if running.blocks(vial) => {
-                if let Some(c) = self.conn.as_mut() {
-                    c.matrix.iter_mut().for_each(|r| *r = 0);
-                }
-            }
-            None => self.last_attempt = None,
-            _ => {}
-        }
+    }
+
+    /// Let go of the keyboard (the HID handle is closed) while a configurator
+    /// may be using it. It is loaded again when the configurator closes, since
+    /// the keymap may have been edited meanwhile.
+    fn hold_back(&mut self) {
+        let Some(c) = self.conn.as_ref() else { return };
+        let (vendor_id, product_id) = (c.info.device.vendor_id, c.info.device.product_id);
+        self.disconnect();
+        self.held_back = Some((vendor_id, product_id));
+        *self.pointer_target.lock().unwrap() = Some(TargetInfo { vendor_id, product_id, pointer: false });
     }
 
     fn disconnect(&mut self) {
@@ -541,6 +547,11 @@ impl Worker {
 
     fn try_connect(&mut self, now: Instant) {
         if self.paused || self.last_attempt.is_some_and(|t| now.duration_since(t) < RECONNECT) {
+            return;
+        }
+        // Leaving a keyboard alone for a configurator: do not even list the
+        // devices until it closes (that resets `last_attempt`).
+        if self.held_back.is_some() && (self.running.vial || self.running.via) {
             return;
         }
         self.last_attempt = Some(now);
@@ -569,16 +580,15 @@ impl Worker {
         for d in order {
             // Never talk to a keyboard a running configurator may be using: its
             // replies would reach that app too. Unknown keyboards count as busy.
-            let busy = match self.store.is_vial(d.vendor_id, d.product_id) {
-                Some(vial) => self.running.blocks(vial),
-                None => self.running.vial || self.running.via,
-            };
-            if busy {
+            if self.running.blocks_kind(self.store.is_vial(d.vendor_id, d.product_id)) {
                 self.held_back.get_or_insert((d.vendor_id, d.product_id));
                 continue;
             }
-            match load(api, d, &self.store) {
-                Ok(conn) => {
+            match load(api, d, &self.store, &self.gate) {
+                Ok(mut conn) => {
+                    let gate = self.gate.clone();
+                    let vial = conn.info.vial_protocol.is_some();
+                    conn.raw.set_guard(move || gate.blocks(Some(vial)));
                     self.store.remember_kind(d.vendor_id, d.product_id, conn.info.vial_protocol.is_some());
                     self.held_back = None;
                     // The pointer is reported also without a mouse layer rule:
@@ -593,6 +603,10 @@ impl Worker {
                     let _ = self.app.emit("hud://keyboard", Some(&conn.info));
                     self.conn = Some(conn);
                     return;
+                }
+                // A configurator opened while the keyboard was being read.
+                Err(LoadError::HeldBack) => {
+                    self.held_back.get_or_insert((d.vendor_id, d.product_id));
                 }
                 Err(LoadError::NeedDefinition) => {
                     self.awaiting_definition = Some((d.vendor_id, d.product_id));
@@ -642,6 +656,7 @@ impl Worker {
                     pressed,
                     auto_mouse: c.engine.auto_mouse_active(),
                     paused: self.paused || self.conn_blocked(),
+                    user_paused: self.paused,
                     notice: if self.conn_blocked() {
                         Some("configurator-running".into())
                     } else if c.info.matrix_available || c.firmware.is_some() {
@@ -654,6 +669,7 @@ impl Worker {
             None => LiveState {
                 connected: false,
                 paused: self.paused || self.held_back.is_some(),
+                user_paused: self.paused,
                 notice: if self.held_back.is_some() { Some("configurator-running".into()) } else { self.notice.clone() },
                 ..Default::default()
             },
@@ -670,6 +686,8 @@ impl Worker {
 enum LoadError {
     /// A VIA keyboard whose layout is not known yet.
     NeedDefinition,
+    /// Vial / VIA opened while the keyboard was being read: the rest was not asked.
+    HeldBack,
     Other(String),
 }
 
@@ -719,8 +737,48 @@ fn current_keycodes(tap_dances: &mut [TapDance], combos: &mut [Combo]) {
     }
 }
 
-fn load(api: &HidApi, d: &DeviceInfo, store: &Store) -> Result<Connection, LoadError> {
+/// What to do when the configurators that count (Vial / VIA) change.
+#[derive(Debug, PartialEq, Eq)]
+enum AppChange {
+    /// Let go of the connected keyboard: a configurator may be using it.
+    HoldBack,
+    /// Look for keyboards again now (one may have been left alone).
+    Reconnect,
+    Nothing,
+}
+
+/// `conn`: the connected keyboard, and whether it is a Vial keyboard.
+fn app_change(before: Running, now: Running, conn: Option<bool>) -> AppChange {
+    match conn {
+        Some(vial) if now.blocks(vial) => AppChange::HoldBack,
+        Some(_) => AppChange::Nothing,
+        None if before != now => AppChange::Reconnect,
+        None => AppChange::Nothing,
+    }
+}
+
+/// Opens the keyboard and reads everything about it. Every request asks
+/// `gate` first; once Vial / VIA shows up, nothing more is sent and the
+/// keyboard is left alone (whatever was read is thrown away).
+fn load(api: &HidApi, d: &DeviceInfo, store: &Store, gate: &Gate) -> Result<Connection, LoadError> {
     let mut raw = RawHid::open(api, &d.path)?;
+    let kind = store.is_vial(d.vendor_id, d.product_id);
+    let gate = gate.clone();
+    let tripped = std::rc::Rc::new(std::cell::Cell::new(false));
+    let seen = tripped.clone();
+    raw.set_guard(move || {
+        let busy = gate.blocks(kind);
+        seen.set(seen.get() || busy);
+        busy
+    });
+    let result = read_keyboard(raw, d, store);
+    if tripped.get() {
+        return Err(LoadError::HeldBack);
+    }
+    result
+}
+
+fn read_keyboard(mut raw: RawHid, d: &DeviceInfo, store: &Store) -> Result<Connection, LoadError> {
     let via_protocol = raw.via_protocol()?;
     let layers = raw.layer_count()? as usize;
     let vial = raw.vial_id();
@@ -1026,12 +1084,35 @@ mod tests {
     }
 
     #[test]
-    fn matrix_is_read_every_round_while_the_pointer_rests() {
-        // Unchanged from before: short taps (layer keys, TG, OSL) need the fast pace.
+    fn matrix_is_read_every_other_round_while_the_pointer_rests() {
+        // REST_POLL: half the requests of reading every 8 ms round.
         let log = Rc::new(Log::default());
         let mut c = connection(log.clone());
         run(&mut c, &log, 1000, |_| false, |_| {});
-        assert_eq!(requests_between(&log, 0, 1000), 125);
+        assert_eq!(requests_between(&log, 0, 1000), 63);
+        assert_eq!(min_gap(&log), 16);
+    }
+
+    #[test]
+    fn late_rounds_at_rest_read_every_round() {
+        // A busy PC runs the loop every 14 ms instead of 8: then every round
+        // reads, instead of every other one (28 ms apart).
+        let log = Rc::new(Log::default());
+        let mut c = connection(log.clone());
+        run_at(&mut c, &log, (0u64..1000).step_by(14), |_| false, |_| {});
+        assert_eq!(requests_between(&log, 0, 1000), 72);
+    }
+
+    #[test]
+    fn a_quick_layer_tap_at_rest_is_seen_at_every_phase() {
+        // MO(1) sends nothing to the PC: only the resting pace can see it.
+        // 24 ms is shorter than any human tap; every start time over 48 ms, so
+        // that a slower pace (one read every 32 ms) would miss some.
+        for from in 400..448 {
+            let (seen, gone) = short_press(from, 24, 0, false, false);
+            assert!(seen, "MO(1) held 24 ms from {from} ms at rest was missed");
+            assert!(gone, "MO(1) held 24 ms from {from} ms stayed on");
+        }
     }
 
     #[test]
@@ -1119,8 +1200,10 @@ mod tests {
         let log = Rc::new(Log::default());
         let mut c = connection(log.clone());
         run(&mut c, &log, 1000, |t| t < 300, |_| {});
-        // Movement ends at 296 ms; from 200 ms later every round reads again.
-        assert_eq!(requests_between(&log, 504, 1000), (1000 - 504) / 8);
+        // Movement ends at 296 ms; from 200 ms later the resting pace is back.
+        assert!(requests_between(&log, 504, 1000) >= (1000 - 504) / 16);
+        let late = log.matrix_requests.borrow().iter().filter(|&&t| t >= 504).copied().collect::<Vec<_>>();
+        assert!(late.windows(2).all(|w| w[1] - w[0] <= 16), "resting reads too far apart: {late:?}");
     }
 
     #[test]
@@ -1145,6 +1228,11 @@ mod tests {
     /// returns whether the key and layer 1 were seen, and whether both were
     /// gone again at the end.
     fn short_press_while_moving(from: u64, ms: u64, read_ms: u64, key_activity: bool) -> (bool, bool) {
+        short_press(from, ms, read_ms, key_activity, true)
+    }
+
+    /// Like `short_press_while_moving`, with the pointer moving or at rest.
+    fn short_press(from: u64, ms: u64, read_ms: u64, key_activity: bool, moving: bool) -> (bool, bool) {
         let log = Rc::new(Log::default());
         log.read_ms.set(read_ms);
         log.held.borrow_mut().push((0, 0, from, from + ms));
@@ -1156,7 +1244,9 @@ mod tests {
         while t < 1000 {
             log.now_ms.set(t);
             let now = log.t0 + Duration::from_millis(t);
-            c.pointer_moved(3, -2, 0, now);
+            if moving {
+                c.pointer_moved(3, -2, 0, now);
+            }
             // Raw Input reports the key going down between this round and the previous one.
             if key_activity && from <= t && previous_round.is_none_or(|previous| from > previous) {
                 c.key_activity();
@@ -1306,8 +1396,8 @@ mod tests {
         let mut c = vial_connection(log.clone());
         run(&mut c, &log, 10_000, |_| false, |_| {});
         assert_eq!(log.lock_checks.borrow().len(), 3, "lock checks in 10 s: {:?}", log.lock_checks.borrow());
-        // The resting pace of matrix reads is unchanged.
-        assert_eq!(requests_between(&log, 0, 1000), 125);
+        // The resting pace of matrix reads is unchanged by the lock checks.
+        assert_eq!(requests_between(&log, 0, 1000), 63);
 
         let log = Rc::new(Log::default());
         let mut c = vial_connection(log.clone());
@@ -1339,5 +1429,84 @@ mod tests {
         current_keycodes(&mut tds, &mut combos);
         assert_eq!((tds[0].on_tap, tds[0].on_hold), (0x00CD, 0x5201));
         assert_eq!(combos[0], Combo { index: 0, keys: vec![0x0D, 0x00CD], output: 0x5201 });
+    }
+
+    // ---------------------------------------------------------------- Vial / VIA open
+
+    fn vial_open() -> Running {
+        Running { vial: true, via: false }
+    }
+
+    #[test]
+    fn a_followed_vial_keyboard_is_let_go_as_soon_as_vial_opens() {
+        assert_eq!(app_change(Running::default(), vial_open(), Some(true)), AppChange::HoldBack);
+        // Also when the watcher already said so earlier (the user stopped ignoring Vial).
+        assert_eq!(app_change(vial_open(), vial_open(), Some(true)), AppChange::HoldBack);
+        // VIA (the desktop app) edits every keyboard.
+        assert_eq!(app_change(Running::default(), Running { vial: false, via: true }, Some(false)), AppChange::HoldBack);
+        // Vial does not edit VIA keyboards.
+        assert_eq!(app_change(Running::default(), vial_open(), Some(false)), AppChange::Nothing);
+    }
+
+    #[test]
+    fn keyboards_are_looked_for_again_when_vial_closes() {
+        assert_eq!(app_change(vial_open(), Running::default(), None), AppChange::Reconnect);
+        assert_eq!(app_change(vial_open(), vial_open(), None), AppChange::Nothing);
+        assert_eq!(app_change(Running::default(), Running::default(), Some(true)), AppChange::Nothing);
+    }
+
+    #[test]
+    fn a_vial_opening_mid_round_stops_the_requests_of_that_round() {
+        // The watcher sees Vial between two rounds of the loop: whatever the
+        // round still had to ask is kept back by the guard.
+        let log = Rc::new(Log::default());
+        let mut c = vial_connection(log.clone());
+        let gate = Gate::fixed(Running::default());
+        let g = gate.clone();
+        c.raw.set_guard(move || g.blocks(Some(true)));
+        run(&mut c, &log, 500, |_| false, |_| {});
+        let before = log.matrix_requests.borrow().len() + log.lock_checks.borrow().len();
+        gate.set(vial_open());
+        let clock = log.now_ms.get();
+        run_at(&mut c, &log, (clock + 8..clock + 4000).step_by(8), |_| false, |_| {});
+        let after = log.matrix_requests.borrow().len() + log.lock_checks.borrow().len();
+        assert_eq!(after, before, "requests reached the keyboard while Vial was open");
+    }
+
+    /// The worker's code without the tests, with no spaces.
+    fn worker_source() -> String {
+        include_str!("device.rs").split("#[cfg(test)]").next().unwrap().split_whitespace().collect()
+    }
+
+    #[test]
+    fn the_worker_checks_for_vial_every_round_before_it_talks() {
+        let body = worker_source();
+        let round = ["self.check_configurator();", "ifself.conn.is_none(){", "self.try_connect(now);", "}", "letactive=!self.paused&&!self.conn_blocked();", "ifactive{", "self.poll(now);"].concat();
+        assert!(body.contains(&round), "the round does not look for Vial before it talks to the keyboard");
+        // The old 2 s check is gone; the watcher thread does the looking.
+        assert!(!body.contains("APP_CHECK"));
+        assert!(body.contains("gate:Gate::watch(),"));
+    }
+
+    #[test]
+    fn letting_go_and_pausing_close_the_keyboard() {
+        let body = worker_source();
+        let hold = ["fnhold_back(&mutself){", "letSome(c)=self.conn.as_ref()else{return};", "let(vendor_id,product_id)=(c.info.device.vendor_id,c.info.device.product_id);", "self.disconnect();"].concat();
+        assert!(body.contains(&hold), "hold_back does not close the keyboard");
+        let pause = ["Ok(Control::SetPaused(p))=>{", "self.paused=p;", "self.disconnect();"].concat();
+        assert!(body.contains(&pause), "pausing does not close the keyboard");
+        // disconnect drops the connection (and with it the HID handle).
+        assert!(body.contains("fndisconnect(&mutself){ifself.conn.take().is_some(){"));
+        // While paused nothing is listed or opened.
+        assert!(body.contains("fntry_connect(&mutself,now:Instant){ifself.paused||"));
+    }
+
+    #[test]
+    fn every_request_of_a_load_asks_the_gate_and_a_kept_back_load_is_thrown_away() {
+        let body = worker_source();
+        let load = ["raw.set_guard(move||{", "letbusy=gate.blocks(kind);", "seen.set(seen.get()||busy);", "busy", "});", "letresult=read_keyboard(raw,d,store);", "iftripped.get(){", "returnErr(LoadError::HeldBack);"].concat();
+        assert!(body.contains(&load), "load does not stop when Vial opens");
+        let kept = ["conn.raw.set_guard(move||gate.blocks(Some(vial)));"].concat();
+        assert!(body.contains(&kept), "a loaded keyboard does not ask the gate before its requests");
     }
 }

@@ -26,6 +26,8 @@ struct AppState {
     /// "Highlight pressed keys". The window saves the choice; this copy only
     /// keeps the tray's check mark right.
     highlight: AtomicBool,
+    /// Paused by the user; keeps the tray item's name right.
+    paused: AtomicBool,
 }
 
 #[derive(serde::Serialize)]
@@ -189,6 +191,17 @@ fn japanese() -> bool {
     sys_locale::get_locale().is_some_and(|l| l.starts_with("ja"))
 }
 
+/// The tray item that pauses talking to the keyboard (for editing it in a
+/// browser) or resumes it.
+fn pause_label(paused: bool) -> &'static str {
+    match (paused, japanese()) {
+        (false, true) => "一時停止",
+        (false, false) => "Pause",
+        (true, true) => "再開",
+        (true, false) => "Resume",
+    }
+}
+
 fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let ja = japanese();
     let t = |ja_text: &'static str, en_text: &'static str| if ja { ja_text } else { en_text };
@@ -202,14 +215,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
         app.state::<AppState>().highlight.load(Ordering::Relaxed),
         None::<&str>,
     )?;
-    let pause = CheckMenuItem::with_id(
-        app,
-        "pause",
-        t("一時停止（Vial で編集するとき）", "Pause (while editing in Vial)"),
-        true,
-        false,
-        None::<&str>,
-    )?;
+    let pause = MenuItem::with_id(app, "pause", pause_label(false), true, None::<&str>)?;
     let reload = MenuItem::with_id(app, "reload", t("キー配列を読み直す", "Reload keymap"), true, None::<&str>)?;
     let reset = MenuItem::with_id(app, "reset", t("レイヤーを初期状態に戻す", "Reset layer state"), true, None::<&str>)?;
     let licenses = MenuItem::with_id(app, "notices", t("ライセンス", "Licenses"), true, None::<&str>)?;
@@ -243,8 +249,8 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
                 let _ = highlight_item.set_checked(enabled);
             }
             "pause" => {
-                let checked = pause.is_checked().unwrap_or(false);
-                send(app, Control::SetPaused(checked));
+                let paused = app.state::<AppState>().paused.load(Ordering::Relaxed);
+                send(app, Control::SetPaused(!paused));
             }
             "reload" => send(app, Control::Reload),
             "reset" => send(app, Control::Reset),
@@ -261,6 +267,15 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let click_sync = click.clone();
     tauri::Listener::listen(app, "hud://click-through", move |e| {
         let _ = click_sync.set_checked(e.payload() == "true");
+    });
+    // The tray item says what it will do: pause, or resume. The worker tells
+    // when the user paused or resumed, from the tray or the settings menu.
+    let pause_sync = pause.clone();
+    let pause_app = app.clone();
+    tauri::Listener::listen(app, "hud://paused", move |e| {
+        let paused = e.payload() == "true";
+        pause_app.state::<AppState>().paused.store(paused, Ordering::Relaxed);
+        let _ = pause_sync.set_text(pause_label(paused));
     });
     // ... and when the settings menu switches "highlight pressed keys".
     let highlight_sync = highlight.clone();
@@ -308,6 +323,7 @@ pub fn run() {
                 control: Mutex::new(control),
                 click_through: AtomicBool::new(false),
                 highlight: AtomicBool::new(false),
+                paused: AtomicBool::new(false),
             });
             build_tray(&handle)?;
             Ok(())

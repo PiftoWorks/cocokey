@@ -115,7 +115,15 @@ pub struct RawHid {
     /// VIA protocol 12+ (QMK 0.19+) answers matrix queries with a row offset
     /// byte before the data; Vial and older VIA do not.
     paged_matrix: bool,
+    /// Asked before every request: true means another program (Vial / VIA)
+    /// may be using the keyboard, so nothing more is sent.
+    guard: Option<Box<dyn FnMut() -> bool>>,
+    /// The guard said no once: every later request fails without being sent.
+    held_back: bool,
 }
+
+/// The error of a request that the guard kept back.
+pub const HELD_BACK: &str = "held back";
 
 impl RawHid {
     pub fn open(api: &HidApi, path: &str) -> Result<Self, String> {
@@ -125,7 +133,8 @@ impl RawHid {
     }
 
     pub fn with_transport(dev: Box<dyn Transport>) -> Self {
-        let mut me = Self { dev, reports: vec![], layer_report_enabled: false, paged_matrix: false };
+        let mut me =
+            Self { dev, reports: vec![], layer_report_enabled: false, paged_matrix: false, guard: None, held_back: false };
         me.drain();
         me
     }
@@ -166,7 +175,22 @@ impl RawHid {
         self.xfer_matching(req, |r| !echo || r[0] == req[0])
     }
 
+    /// Ask `guard` before every request from now on (see `held_back`).
+    pub fn set_guard(&mut self, guard: impl FnMut() -> bool + 'static) {
+        self.guard = Some(Box::new(guard));
+    }
+
+    /// Did the guard keep a request back?
+    #[cfg(test)]
+    pub fn held_back(&self) -> bool {
+        self.held_back
+    }
+
     fn xfer_matching(&mut self, req: &[u8], accept: impl Fn(&[u8; REPORT]) -> bool) -> Result<[u8; REPORT], String> {
+        if self.held_back || self.guard.as_mut().is_some_and(|keep_back| keep_back()) {
+            self.held_back = true;
+            return Err(HELD_BACK.into());
+        }
         // Throw away anything left over before asking.
         let mut buf = [0u8; REPORT];
         while let Ok(n) = self.dev.read_timeout(&mut buf, 0) {
@@ -492,6 +516,51 @@ mod tests {
                 None => Ok(0),
             }
         }
+    }
+
+    /// Echoes every request and counts what was sent.
+    struct Echo {
+        sent: std::rc::Rc<std::cell::Cell<usize>>,
+        replies: VecDeque<[u8; REPORT]>,
+    }
+
+    impl Transport for Echo {
+        fn write(&mut self, data: &[u8]) -> Result<usize, String> {
+            self.sent.set(self.sent.get() + 1);
+            let mut r = [0u8; REPORT];
+            r[..REPORT.min(data.len() - 1)].copy_from_slice(&data[1..1 + REPORT.min(data.len() - 1)]);
+            self.replies.push_back(r);
+            Ok(data.len())
+        }
+
+        fn read_timeout(&mut self, buf: &mut [u8], _timeout_ms: i32) -> Result<usize, String> {
+            match self.replies.pop_front() {
+                Some(r) => {
+                    buf[..REPORT].copy_from_slice(&r);
+                    Ok(REPORT)
+                }
+                None => Ok(0),
+            }
+        }
+    }
+
+    #[test]
+    fn once_the_guard_says_no_nothing_more_is_sent() {
+        // Vial opened while a keymap was being read: the rest of the reading
+        // must not reach the keyboard, even if Vial closes again meanwhile.
+        let sent = std::rc::Rc::new(std::cell::Cell::new(0));
+        let mut raw = RawHid::with_transport(Box::new(Echo { sent: sent.clone(), replies: VecDeque::new() }));
+        let configurator = std::rc::Rc::new(std::cell::Cell::new(false));
+        let seen = configurator.clone();
+        raw.set_guard(move || seen.get());
+        assert!(raw.xfer(&[VIA_GET_LAYER_COUNT]).is_ok());
+        configurator.set(true);
+        assert_eq!(raw.xfer(&[VIA_GET_LAYER_COUNT]).unwrap_err(), HELD_BACK);
+        configurator.set(false);
+        assert_eq!(raw.xfer(&[VIA_GET_LAYER_COUNT]).unwrap_err(), HELD_BACK);
+        assert!(raw.vial_unlock_status().is_err());
+        assert_eq!(sent.get(), 1, "requests reached the keyboard after the guard said no");
+        assert!(raw.held_back());
     }
 
     fn vial(slots: Vec<(u8, [u16; 4], u16)>, unlock: Option<u8>) -> RawHid {

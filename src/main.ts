@@ -54,7 +54,10 @@ interface LiveState {
   source: "keys" | "firmware" | "";
   pressed: [number, number][];
   autoMouse: boolean;
+  /** Not talking to the keyboard: paused by the user, or Vial / VIA is open. */
   paused: boolean;
+  /** Paused by the user (tray or this menu). */
+  userPaused?: boolean;
   notice: string | null;
 }
 
@@ -529,7 +532,7 @@ function buildMenu() {
     ${devices.length > 1 ? field(t("menu.device"), `<select id="m-device">${deviceOptions}</select>`) : ""}
     ${kb?.autoMouseLayer != null ? toggle("m-automouse", autoMouse, t("menu.autoMouse"), "hint.autoMouse", t("menu.autoMouseNote")) : ""}
     ${toggle("m-ignore", ignoreConfigurators, t("menu.ignoreVial"), "hint.ignoreVial", t("menu.ignoreVialNote"))}
-    ${toggle("m-pause", st.paused, t("menu.pause"), "hint.pause")}
+    ${toggle("m-pause", !!st.userPaused, t("menu.pause"), "hint.pause")}
     ${sec("sec.actions")}
     ${item("rename", t("menu.names"))}
     ${item("parts", editingParts ? t("parts.done") : t("menu.parts"), editingParts ? undefined : "hint.parts")}

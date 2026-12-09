@@ -138,3 +138,14 @@ describe("tap dance / combo list: wiring", () => {
     }
   });
 });
+
+describe("pause: wiring", () => {
+  it("shows the user's own pause, not the one while Vial is open", () => {
+    expect(mainTs).toContain('toggle("m-pause", !!st.userPaused, t("menu.pause"), "hint.pause")');
+  });
+
+  it("says the pause is for Vial and VIA in a browser (the desktop Vial pauses by itself)", () => {
+    expect(i18n).toContain('"hint.pause": "When using Vial or VIA in a browser",');
+    expect(i18n).toContain('"hint.pause": "ブラウザで Vial・VIA を使うとき",');
+  });
+});
