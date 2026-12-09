@@ -17,6 +17,11 @@ configure: plug in a Vial or VIA keyboard and the HUD draws it.
 - **Plain keyboards too** — when you type on an ordinary keyboard the HUD
   switches to a standard US or JIS layout and shows Shift and held keys.
 - **Macros** — shows what every macro does, on the keys and in a full list.
+- **Tap dances and combos** (Vial) — tap dance keys say what tap, hold, double
+  tap and tap then hold do (point at the key for all four; while you hold it,
+  the top bar says what it can still do). Keys used by a combo carry its number
+  in the corner, and the keys they combine with light up. The list button shows
+  every tap dance and combo.
 - **How to switch** — lists every key on the current layer that changes the
   layer, including each tap dance gesture (tap / hold / double tap).
 - **Pressed keys** light up; keys that fall through to a lower layer are shown
@@ -46,7 +51,8 @@ To remove it, open **Settings → Apps** in Windows and uninstall **CoCoKey**.
   is supported; its keycodes are translated.
 - The keyboard must be **unlocked** in Vial for layer tracking by key presses
   (Vial blocks reading the switch matrix while locked). Keyboards built with
-  `VIAL_INSECURE`, like the Svalboard, are always unlocked.
+  `VIAL_INSECURE`, like the Svalboard, are always unlocked. Some keyboards lock
+  again when they are plugged in again; the HUD then asks you to unlock it.
 
 ## Usage
 
@@ -59,6 +65,7 @@ Start CoCoKey and connect the keyboard; it is picked up automatically.
 | Preview another layer | click its number in the top bar (click again or press Esc to go back) |
 | Rename a layer | double-click the layer name |
 | Macro list | `M` button |
+| Tap dance and combo list | list button next to `M` (click a row to light its keys) |
 | Keep on top | pin button |
 | Add a VIA definition | drop the `.json` file on the window |
 | Settings | `⋯` button |
@@ -94,7 +101,7 @@ Requires Node.js 22 (22.23.4 or later) or 24 (24.22.1 or later), Rust 1.85+ and 
 CoCoKey talks to the keyboard over the VIA raw HID interface
 (usage page `0xFF60`):
 
-1. reads the layer count, the keymap, the tap dance table and the tapping term;
+1. reads the layer count, the keymap, the tap dance and combo tables and the tapping term;
 2. downloads the keyboard definition that Vial stores in the firmware
    (matrix size and physical layout);
 3. polls the switch matrix about 120 times a second and replays the layer
@@ -146,6 +153,9 @@ CoCoKey（ココキー）は、キーボードがいまどのレイヤーにい�
 - キーの押下からレイヤーの切り替え（MO / TO / TG / OSL / TT / LT / DF /
   タップダンス）を追跡します。ファームウェアに[小さな追加](docs/firmware-layer-report.md)
   をすると、キーボードから正確なレイヤーを受け取れます。
+- Vial のキーボードのタップダンスは「タップ」「長押し」「2回タップ」「タップして長押し」で表示します。
+  キーに乗せると 4 つの動作をすべて、押している間は上の行にそのキーでできることを出します。
+  コンボに使うキーには角に番号が付き、組めるキーが光ります。M の隣のボタンで一覧を開けます。
 - Svalboard は指ごとのクラスタ配置で表示します。
 - トラックボールを動かすとマウスレイヤーに切り替わるキーボード（Svalboard・Keyball・
   cocot・Charybdis / Dilemma・torabo-tsuki・mtk64erp）は、その切り替わりにも追従します。
@@ -172,6 +182,7 @@ CoCoKey（ココキー）は、キーボードがいまどのレイヤーにい�
 - レイヤーの追跡には、Vial か VIA のファームウェアのキーボードが要ります。
 - Vial のキーボードは、Vial でロックを解除した状態で使ってください（ロック中はキーの押下を読めません）。
   `VIAL_INSECURE` で作ったキーボード（Svalboard など）は常に解除されています。
+  抜き差しで再びロックされるキーボードもあります。そのときは解除の案内が出ます。
 
 ### プライバシー
 
