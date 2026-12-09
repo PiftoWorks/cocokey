@@ -41,7 +41,11 @@ const ctx: Context = {
 describe("tap dance on the key", () => {
   it("leaves out empty actions and fits in two lines", () => {
     const esc = label(ESC, ctx).text;
-    expect(label(0x5700, ctx)).toEqual({ text: `hold L1 hold\ntap+hold ${esc}`, cat: "dance" });
+    expect(label(0x5700, ctx)).toEqual({
+      text: `hold L1 hold\ntap+hold ${esc}`,
+      cat: "dance",
+      fallbacks: [`hold\nL1 hold\ntap+hold\n${esc}`, `L1\nhold\n${esc}`],
+    });
     expect(label(0x5700, ctx).text).not.toContain("–");
   });
 

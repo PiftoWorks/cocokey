@@ -5,9 +5,10 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 
 import { AutostartSwitch, type AutostartState, type Call } from "./autostart";
+import { comboMark, comboTip, danceHeld, danceTip, isDance, listHtml, listTabs, partnersOf, picked, TD_BASE, type ListPick, type ListTab } from "./dance";
 import { GLOW_CLASS, glowActive, raisePressed, readHighlight, saveHighlight } from "./highlight";
 import { t } from "./i18n";
-import { KC_NO, KC_TRNS, label, switchesOf, type Context, type CustomKeycode, type TapDance } from "./keycodes";
+import { KC_NO, KC_TRNS, label, switchesOf, type Combo, type Context, type CustomKeycode, type TapDance } from "./keycodes";
 import { layoutFor, type Layout } from "./layout";
 import { describeMacro, parseMacros } from "./macros";
 import { renderBoard, type KeyView, type Part } from "./render";
@@ -30,6 +31,8 @@ interface KeyboardInfo {
   cols: number;
   keymap: number[];
   tapDances: TapDance[];
+  /** Vial combos. Missing in keymaps remembered by older versions. */
+  combos?: Combo[];
   definition: { name?: string; customKeycodes?: CustomKeycode[] } | null;
   matrixAvailable: boolean;
   firmwareReports: boolean;
@@ -73,6 +76,14 @@ let devices: DeviceInfo[] = [];
 let layout: Layout | null = null;
 let ctx: Context = { tapDances: [], custom: [] };
 let preview: number | null = null;
+/** The tap dance / combo list below the board, and the row picked in it. */
+let listView = false;
+let listTab: ListTab = "dance";
+let listPick: ListPick | null = null;
+/** What the list was last drawn from (it is redrawn only when this changes). */
+let listDrawn = "";
+/** The key under the mouse ("row,col"): its combo partners light up. */
+let hoverKey: string | null = null;
 let clickThrough = false;
 let names: Record<string, string> = {};
 /** Per-keyboard part overrides: "row,col" -> hidden / trackball. */
@@ -272,6 +283,7 @@ function render() {
   hud.classList.toggle("no-switches", !showSwitches);
 
   const standard = showingStandard();
+  renderList(listView && !standard && !!kb && !!layout && !awaitingDefinition());
   const glow = applyGlow(standard);
   if (standard) {
     renderStandard(glow);
@@ -317,6 +329,12 @@ function render() {
 
   // status line
   const status: string[] = [];
+  // A tap dance key being held: what it can still do comes first.
+  for (const [r, c] of preview === null ? st.pressed : []) {
+    const kc = resolve(r, c, mask).kc;
+    const held = isDance(kc) ? danceHeld(kc - TD_BASE, ctx) : "";
+    if (held && !status.includes(held)) status.push(held);
+  }
   if (preview !== null && !editingParts) status.push(t("tip.preview"));
   else if (!cached) {
     status.push(st.source === "firmware" ? t("src.firmware") : t("src.keys"));
@@ -340,13 +358,26 @@ function render() {
       otherKeys.has(0x36));
   const shown_ctx = { ...ctx, shift };
   const macroKeys = new Map<number, string>();
+  // Combo partners of the keys being pressed and of the key under the mouse.
+  const pressedCodes = preview === null ? st.pressed.map(([r, c]) => resolve(r, c, mask).kc) : [];
+  const hovered = hoverKey?.split(",").map(Number);
+  const hoverCode = hovered ? resolve(hovered[0], hovered[1], mask).kc : KC_NO;
+  const partners = new Set([...partnersOf(pressedCodes, ctx), ...partnersOf([hoverCode], ctx)]);
   const views: KeyView[] = layout.keys.map((key) => {
     const r = resolve(key.row, key.col, mask);
     const macro = r.kc >= 0x7700 && r.kc <= 0x777f ? r.kc & 0x7f : -1;
     if (macro >= 0 && !parts[`${key.row},${key.col}`]) macroKeys.set(macro, key.name);
+    const tips = [
+      macro >= 0 ? `M${macro}: ${ctx.macroText?.[macro] ?? ""}` : undefined,
+      isDance(r.kc) ? danceTip(r.kc - TD_BASE, ctx) : undefined,
+      comboTip(r.kc, ctx),
+    ].filter((x) => x);
     return {
       key,
-      tip: macro >= 0 ? `M${macro}: ${ctx.macroText?.[macro] ?? ""}` : undefined,
+      tip: tips.length ? tips.join("\n") : undefined,
+      mark: comboMark(r.kc, ctx),
+      partner: partners.has(r.kc),
+      lit: listView && picked(r.kc, listPick, ctx),
       label: key.encoder !== undefined ? dialLabel(key, r.kc, mask, shown_ctx) : label(r.kc, shown_ctx),
       inherited: r.layer !== shown && r.kc !== KC_NO,
       pressed: preview === null && pressed.has(`${key.row},${key.col}`),
@@ -432,11 +463,17 @@ function setKeyboard(info: KeyboardInfo | null) {
   kb = info;
   if (!info) {
     layout = null;
+    $("btn-list").hidden = true;
+    if (listView) toggleListView(false);
     schedule();
     return;
   }
   layout = layoutFor(info.device.vendor_id, info.device.product_id, info.definition);
-  ctx = { tapDances: info.tapDances, custom: info.definition?.customKeycodes ?? [] };
+  ctx = { tapDances: info.tapDances, combos: info.combos ?? [], custom: info.definition?.customKeycodes ?? [] };
+  listPick = null;
+  const hasList = listTabs(ctx).length > 0;
+  $("btn-list").hidden = !hasList;
+  if (!hasList && listView) toggleListView(false);
   const macros = parseMacros(info.macroBuffer ?? [], info.macroCount ?? 0);
   ctx.macroText = macros.map((m) => describeMacro(m, ctx));
   // Keyboards without friendly key names: call keys by what they type on layer 0.
@@ -719,6 +756,7 @@ let macroView = false;
 
 function toggleMacroView(force?: boolean) {
   macroView = force ?? !macroView;
+  if (macroView && listView) toggleListView(false);
   $("btn-macros").classList.toggle("active", macroView);
   schedule();
 }
@@ -765,10 +803,37 @@ function renderMacroView() {
   view.innerHTML = cards.length ? cards.join("") : `<p class="none">${t("macro.none")}</p>`;
 }
 
-/** Leave menus, the macro list, part editing and layer preview. */
+/** Open or close the tap dance / combo list below the board. */
+function toggleListView(force?: boolean) {
+  listView = force ?? !listView;
+  if (!listView) listPick = null;
+  if (listView && macroView) toggleMacroView(false);
+  $("btn-list").classList.toggle("active", listView);
+  schedule();
+}
+
+/** Show or hide the list; its rows are redrawn only when something in them changed. */
+function renderList(show: boolean) {
+  const view = $("list-view");
+  $("hud").classList.toggle("list-mode", show);
+  view.hidden = !show;
+  if (!show) {
+    listDrawn = "";
+    return;
+  }
+  const tabs = listTabs(ctx);
+  if (!tabs.includes(listTab)) listTab = tabs[0] ?? "dance";
+  const key = JSON.stringify([kb?.id, listTab, listPick, ctx.tapDances, ctx.combos]);
+  if (key === listDrawn) return;
+  listDrawn = key;
+  view.innerHTML = listHtml(listTab, listPick, ctx);
+}
+
+/** Leave menus, the macro list, the tap dance / combo list, part editing and layer preview. */
 function closeTemporaryModes() {
   toggleMenu(false);
   if (macroView) toggleMacroView(false);
+  if (listView) toggleListView(false);
   if (editingParts) toggleEditParts(false);
   preview = null;
   schedule();
@@ -862,6 +927,40 @@ function wire() {
     toggleMenu(false);
     toggleMacroView();
   };
+  $("btn-list").innerHTML = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="4.5" width="7" height="6" rx="1.5"/><rect x="13.5" y="4.5" width="7" height="6" rx="1.5"/><path d="M7 10.5v3.5h10v-3.5M12 14v5.5"/></svg>';
+  $("btn-list").title = t("list.tip");
+  $("btn-list").onclick = (e) => {
+    e.stopPropagation();
+    toggleMenu(false);
+    toggleListView();
+  };
+  $("list-view").onclick = (e) => {
+    const target = e.target as HTMLElement;
+    const tab = target.closest<HTMLElement>("button[data-tab]")?.dataset.tab as ListTab | undefined;
+    if (tab) {
+      listTab = tab;
+      listPick = null;
+    } else {
+      const row = target.closest<HTMLElement>("tr[data-index]");
+      if (!row) return;
+      const index = Number(row.dataset.index);
+      listPick = listPick?.tab === listTab && listPick.index === index ? null : { tab: listTab, index };
+    }
+    schedule();
+  };
+  // Combo partners of the key under the mouse light up.
+  const board = document.getElementById("board")!;
+  board.addEventListener("mouseover", (e) => {
+    const key = (e.target as Element).closest("g[data-key]")?.getAttribute("data-key") ?? null;
+    if (key === hoverKey) return;
+    hoverKey = key;
+    if (ctx.combos?.length) schedule();
+  });
+  board.addEventListener("mouseleave", () => {
+    if (hoverKey === null) return;
+    hoverKey = null;
+    if (ctx.combos?.length) schedule();
+  });
   $("grip").title = t("tip.grip");
   $("layer-name").title = t("menu.names");
 
@@ -955,7 +1054,7 @@ async function main() {
   });
   // Esc from any keyboard, even when the HUD window does not have focus.
   await listen("hud://escape", () => {
-    if (editingParts || macroView || preview !== null || !$("menu").hidden) closeTemporaryModes();
+    if (editingParts || macroView || listView || preview !== null || !$("menu").hidden) closeTemporaryModes();
   });
   await listen<boolean>("hud://click-through", (e) => {
     clickThrough = e.payload;

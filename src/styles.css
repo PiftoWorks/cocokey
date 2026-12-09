@@ -208,6 +208,10 @@ body {
   cursor: pointer;
 }
 
+.tool[hidden] {
+  display: none;
+}
+
 .tool.active {
   color: var(--accent);
   background: var(--accent-soft);
@@ -459,10 +463,104 @@ body {
   pointer-events: none;
 }
 
+/* ------------------------------------------------- tap dance / combo list
+   Takes the place of the switch list while open; the board stays visible so
+   a picked row can light its keys. */
+#hud.list-mode #switches {
+  display: none;
+}
+
+#list-view {
+  flex: 0 0 auto;
+  height: 36%;
+  min-height: 84px;
+  max-height: 220px;
+  overflow: auto;
+  border-top: 1px solid var(--line);
+  padding: 4px 4px 0;
+  font-size: 11.5px;
+  scrollbar-width: thin;
+  animation: list-in 0.18s ease-out;
+}
+
+#list-view[hidden] {
+  display: none;
+}
+
+@keyframes list-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #list-view {
+    animation: none;
+  }
+}
+
+#list-view .tabs {
+  display: flex;
+  gap: 4px;
+  margin-bottom: 4px;
+}
+
+#list-view .tabs button {
+  font: inherit;
+  padding: 2px 10px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+#list-view .tabs button[aria-selected="true"] {
+  color: var(--text);
+  background: var(--surface-2);
+  border-color: var(--accent-line);
+}
+
+#list-view table {
+  border-collapse: collapse;
+  width: 100%;
+}
+
+#list-view th,
+#list-view td {
+  text-align: left;
+  padding: 2px 8px 2px 4px;
+  white-space: nowrap;
+}
+
+#list-view thead th {
+  color: var(--muted);
+  font-weight: 600;
+}
+
+#list-view tbody tr {
+  cursor: pointer;
+}
+
+#list-view tbody tr:hover {
+  background: var(--surface-2);
+}
+
+#list-view tbody tr.sel {
+  background: var(--accent-soft);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+
+#list-view td.none {
+  color: var(--muted);
+}
+
 /* ---------------------------------------------------------------- macro view */
 
 #hud.macro-mode #board,
-#hud.macro-mode #switches {
+#hud.macro-mode #switches,
+#hud.macro-mode #list-view {
   display: none;
 }
 
@@ -586,6 +684,31 @@ body {
   opacity: 0.42;
 }
 
+/* combos: the number in the corner, the keys that can be pressed with the
+   one pressed or pointed at, and the keys of the row picked in the list */
+.key text.mark {
+  text-anchor: end;
+  font-family: var(--font-ui);
+  font-size: 0.16px;
+  font-weight: 700;
+  fill: var(--legend);
+  opacity: 0.7;
+}
+
+.key.partner :is(rect, circle) {
+  stroke: var(--accent-line);
+  stroke-width: 0.06;
+  stroke-dasharray: 0.12 0.07;
+  opacity: 1;
+}
+
+/* amber, so a picked key does not look like a pressed one (accent) */
+.key.lit :is(rect, circle) {
+  stroke: #ffc861;
+  stroke-width: 0.1;
+  opacity: 1;
+}
+
 .key.pressed circle {
   stroke: var(--accent);
   stroke-width: 0.08;
@@ -695,6 +818,10 @@ body {
 
 #hud.glow-mode .key.pressed {
   filter: url(#key-glow);
+}
+
+#hud.glow-mode .key:is(.partner, .lit):not(.pressed) {
+  filter: brightness(0.8);
 }
 
 #hud.glow-mode .key.pressed :is(rect, circle) {

@@ -42,6 +42,8 @@ export interface Context {
 export interface Label {
   text: string;
   cat: Category;
+  /** Shorter texts to use, in order, when `text` does not fit on the key without being cut. */
+  fallbacks?: string[];
 }
 
 export const KC_NO = 0x0000;
@@ -211,8 +213,17 @@ function danceLabel(index: number, ctx: Context): Label {
   const td = ctx.tapDances[index];
   const acts = td ? danceActions(td) : [];
   if (!acts.length) return { text: `TD${index}`, cat: "dance" };
-  const lines = acts.slice(0, DANCE_LINES).map((a) => `${t(`td.${a.gesture}`)} ${flatLabel(a.kc, ctx)}`);
-  return { text: lines.join("\n"), cat: "dance" };
+  const shown = acts.slice(0, DANCE_LINES).map((a) => ({ word: t(`td.${a.gesture}`), what: flatLabel(a.kc, ctx) }));
+  return {
+    text: shown.map((a) => `${a.word} ${a.what}`).join("\n"),
+    cat: "dance",
+    // Narrow keys: the word above what it does, then only what it does
+    // (the hover text and the line shown while held still say which is which).
+    fallbacks: [
+      shown.flatMap((a) => [a.word, a.what]).join("\n"),
+      acts.slice(0, DANCE_LINES).map((a) => label(a.kc, ctx).text).join("\n"),
+    ],
+  };
 }
 
 export type SwitchKind = "to" | "mo" | "tg" | "osl" | "df" | "tt" | "lt" | "lm";

@@ -13,6 +13,12 @@ export interface KeyView {
   part?: Part;
   /** Parts are being edited: show hidden ones faintly. */
   editing?: boolean;
+  /** Numbers of the combos this key is part of, drawn in its corner. */
+  mark?: string;
+  /** Can be pressed together with the key being pressed or pointed at (a combo). */
+  partner?: boolean;
+  /** Belongs to the row picked in the tap dance / combo list. */
+  lit?: boolean;
 }
 
 /** Per-key override for keyboards whose build differs from the definition. */
@@ -53,6 +59,18 @@ function clip(line: string, w: number, size: number): string {
   return out + "…";
 }
 
+/** Whether these lines fit a key of this size without a line dropped or cut. */
+function fits(lines: string[], w: number, h: number): boolean {
+  const size = fitText(lines, w, h);
+  const maxLines = Math.max(1, Math.floor((h - 0.06) / (size * 1.08)));
+  return lines.length <= maxLines && lines.every((l) => clip(l, w, size) === l);
+}
+
+/** The first text that fits the key without being cut; otherwise the last one. */
+export function pickText(texts: string[], w: number, h: number): string {
+  return texts.find((s) => fits(s.split("\n"), w, h)) ?? texts[texts.length - 1];
+}
+
 /** Key name, its matrix position (useful when checking a definition) and extras. */
 function tooltip(v: KeyView): string {
   const k = v.key;
@@ -84,8 +102,10 @@ export function renderBoard(svg: SVGSVGElement, layout: Layout, views: KeyView[]
       v.pressed ? "pressed" : "",
       v.part === "hidden" ? "hidden-part" : "",
       v.editing ? "editable" : "",
+      v.partner ? "partner" : "",
+      v.lit ? "lit" : "",
     ].join(" ");
-    const labelText = ball ? "🖲" : v.label.text;
+    const labelText = ball ? "🖲" : v.label.fallbacks ? pickText([v.label.text, ...v.label.fallbacks], w, h) : v.label.text;
     let lines = labelText ? labelText.split("\n") : [];
     const size = lines.length ? fitText(lines, w, h) : 0;
     // drop lines that no longer fit vertically, then clip the rest
@@ -103,6 +123,7 @@ export function renderBoard(svg: SVGSVGElement, layout: Layout, views: KeyView[]
           ? `<circle class="dial" cx="${(x + w / 2).toFixed(3)}" cy="${(y + h / 2).toFixed(3)}" r="${((Math.min(w, h) / 2) * (ball ? 1.35 : 1)).toFixed(3)}" />`
           : `<rect x="${x.toFixed(3)}" y="${y.toFixed(3)}" width="${w.toFixed(3)}" height="${h.toFixed(3)}" rx="0.12" />`) +
         text +
+        (v.mark && !ball ? `<text class="mark" x="${(x + w - 0.07).toFixed(3)}" y="${(y + 0.19).toFixed(3)}">${esc(v.mark)}</text>` : "") +
         `</g>`,
     );
   }
