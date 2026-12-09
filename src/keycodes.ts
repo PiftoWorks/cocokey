@@ -21,8 +21,17 @@ export interface CustomKeycode {
   shortName?: string;
 }
 
+/** A Vial combo: pressing `keys` together sends `output`. `index` is its slot in Vial. */
+export interface Combo {
+  index: number;
+  keys: number[];
+  output: number;
+}
+
 export interface Context {
   tapDances: TapDance[];
+  /** Vial combos (none on VIA keyboards). */
+  combos?: Combo[];
   custom: CustomKeycode[];
   /** Show what the keys type while Shift is held. */
   shift?: boolean;
@@ -168,32 +177,41 @@ export function label(kc: number, ctx: Context): Label {
   return { text: "0x" + kc.toString(16).padStart(4, "0"), cat: "edit" };
 }
 
-function short(kc: number, ctx: Context): string {
-  if (kc === KC_NO) return "–";
-  const e = layerEffect(kc);
-  if (e) {
-    switch (e.kind) {
-      case "to": return `L${e.layer}`;
-      case "mo": case "lt": case "lm": return `(L${e.layer})`;
-      case "tg": case "tt": return `L${e.layer}⇄`;
-      case "osl": return `L${e.layer}¹`;
-      case "df": return `L${e.layer}*`;
-    }
-  }
+/** A keycode's label on one line, e.g. "L1 押す間". */
+export function flatLabel(kc: number, ctx: Context): string {
   return label(kc, ctx).text.replace(/\n/g, " ");
 }
 
+export type DanceGesture = "tap" | "hold" | "double" | "tapHold";
+
+/** The four actions of a tap dance, in Vial's order. */
+export const DANCE_FIELDS: readonly [DanceGesture, "onTap" | "onHold" | "onDoubleTap" | "onTapHold"][] = [
+  ["tap", "onTap"],
+  ["hold", "onHold"],
+  ["double", "onDoubleTap"],
+  ["tapHold", "onTapHold"],
+];
+
+/**
+ * The actions of a tap dance that do something. Empty ones (KC_NO) are left
+ * out, and so is a momentary layer on a double tap: it is released at once.
+ */
+export function danceActions(td: TapDance): { gesture: DanceGesture; kc: number }[] {
+  return DANCE_FIELDS.filter(([g, f]) => {
+    if (td[f] === KC_NO) return false;
+    const e = layerEffect(td[f]);
+    return !(g === "double" && e && (e.kind === "mo" || e.kind === "lm"));
+  }).map(([gesture, f]) => ({ gesture, kc: td[f] }));
+}
+
+/** At most two lines on the key; the hover text has every action. */
+const DANCE_LINES = 2;
+
 function danceLabel(index: number, ctx: Context): Label {
   const td = ctx.tapDances[index];
-  if (!td) return { text: `TD${index}`, cat: "dance" };
-  const lines = [`${t("tap1")} ${short(td.onTap, ctx)}`];
-  if (td.onHold) lines.push(`${t("holdShort")} ${short(td.onHold, ctx)}`);
-  // A momentary action on a double tap is released at once and does nothing.
-  const dbl = layerEffect(td.onDoubleTap);
-  if (td.onDoubleTap && !(dbl && (dbl.kind === "mo" || dbl.kind === "lm"))) {
-    lines.push(`${t("tap2")} ${short(td.onDoubleTap, ctx)}`);
-  }
-  if (td.onTapHold) lines.push(`${t("tapHold")} ${short(td.onTapHold, ctx)}`);
+  const acts = td ? danceActions(td) : [];
+  if (!acts.length) return { text: `TD${index}`, cat: "dance" };
+  const lines = acts.slice(0, DANCE_LINES).map((a) => `${t(`td.${a.gesture}`)} ${flatLabel(a.kc, ctx)}`);
   return { text: lines.join("\n"), cat: "dance" };
 }
 
