@@ -462,6 +462,7 @@ impl Worker {
                 // start over cleanly after the user is done editing.
                 Ok(Control::SetPaused(p)) => {
                     self.paused = p;
+                    self.held_back = None;
                     self.disconnect();
                     self.last_attempt = None;
                     let _ = self.app.emit("hud://paused", p);
@@ -549,11 +550,7 @@ impl Worker {
         if self.paused || self.last_attempt.is_some_and(|t| now.duration_since(t) < RECONNECT) {
             return;
         }
-        // Leaving a keyboard alone for a configurator: do not even list the
-        // devices until it closes (that resets `last_attempt`).
-        if self.held_back.is_some() && (self.running.vial || self.running.via) {
-            return;
-        }
+        // Keep looking: Vial may own one keyboard while a VIA-only keyboard is available.
         self.last_attempt = Some(now);
         if self.api.is_none() {
             match HidApi::new() {
@@ -659,7 +656,7 @@ impl Worker {
                     user_paused: self.paused,
                     notice: if self.conn_blocked() {
                         Some("configurator-running".into())
-                    } else if c.info.matrix_available || c.firmware.is_some() {
+                    } else if c.info.matrix_available {
                         self.notice.clone()
                     } else {
                         Some("matrix-locked".into())
@@ -670,7 +667,7 @@ impl Worker {
                 connected: false,
                 paused: self.paused || self.held_back.is_some(),
                 user_paused: self.paused,
-                notice: if self.held_back.is_some() { Some("configurator-running".into()) } else { self.notice.clone() },
+                notice: if self.paused { None } else if self.held_back.is_some() { Some("configurator-running".into()) } else { self.notice.clone() },
                 ..Default::default()
             },
         };
@@ -1456,6 +1453,27 @@ mod tests {
     }
 
     #[test]
+    fn a_vial_keyboard_reports_relock_even_with_firmware_layer_reports() {
+        let body = worker_source();
+        assert!(body.contains("elseifc.info.matrix_available{self.notice.clone()}"));
+        assert!(!body.contains("c.info.matrix_available||c.firmware.is_some()"));
+    }
+
+    #[test]
+    fn a_held_vial_keyboard_does_not_stop_searching_for_a_via_keyboard() {
+        let body = worker_source();
+        assert!(!body.contains("ifself.held_back.is_some()&&(self.running.vial||self.running.via){return;}"));
+        assert!(body.contains("self.running.blocks_kind(self.store.is_vial(d.vendor_id,d.product_id))"));
+    }
+
+    #[test]
+    fn user_pause_clears_a_stale_configurator_notice() {
+        let body = worker_source();
+        assert!(body.contains("self.paused=p;self.held_back=None;self.disconnect();"));
+        assert!(body.contains("notice:ifself.paused{None}elseifself.held_back.is_some(){Some(\"configurator-running\".into())}"));
+    }
+
+    #[test]
     fn a_vial_opening_mid_round_stops_the_requests_of_that_round() {
         // The watcher sees Vial between two rounds of the loop: whatever the
         // round still had to ask is kept back by the guard.
@@ -1493,7 +1511,7 @@ mod tests {
         let body = worker_source();
         let hold = ["fnhold_back(&mutself){", "letSome(c)=self.conn.as_ref()else{return};", "let(vendor_id,product_id)=(c.info.device.vendor_id,c.info.device.product_id);", "self.disconnect();"].concat();
         assert!(body.contains(&hold), "hold_back does not close the keyboard");
-        let pause = ["Ok(Control::SetPaused(p))=>{", "self.paused=p;", "self.disconnect();"].concat();
+        let pause = ["Ok(Control::SetPaused(p))=>{", "self.paused=p;", "self.held_back=None;", "self.disconnect();"].concat();
         assert!(body.contains(&pause), "pausing does not close the keyboard");
         // disconnect drops the connection (and with it the HID handle).
         assert!(body.contains("fndisconnect(&mutself){ifself.conn.take().is_some(){"));

@@ -7,6 +7,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { AutostartSwitch, type AutostartState, type Call } from "./autostart";
 import { comboMark, comboTip, danceHeld, danceTip, isDance, listHtml, listTabs, partnersOf, picked, TD_BASE, type ListPick, type ListTab } from "./dance";
 import { GLOW_CLASS, glowActive, raisePressed, readHighlight, saveHighlight } from "./highlight";
+import { updateHeldKeys } from "./held-keys";
 import { t } from "./i18n";
 import { KC_NO, KC_TRNS, label, switchesOf, type Combo, type Context, type CustomKeycode, type TapDance } from "./keycodes";
 import { layoutFor, type Layout } from "./layout";
@@ -85,6 +86,8 @@ let listTab: ListTab = "dance";
 let listPick: ListPick | null = null;
 /** What the list was last drawn from (it is redrawn only when this changes). */
 let listDrawn = "";
+/** Keycodes from press time, retained while a layer change changes the visible key. */
+let heldKeys = new Map<string, number>();
 /** The key under the mouse ("row,col"): its combo partners light up. */
 let hoverKey: string | null = null;
 let clickThrough = false;
@@ -335,7 +338,7 @@ function render() {
   const status: string[] = [];
   // A tap dance key being held: what it can still do comes first.
   for (const [r, c] of preview === null ? st.pressed : []) {
-    const kc = resolve(r, c, mask).kc;
+    const kc = heldKeys.get(`${r},${c}`) ?? resolve(r, c, mask).kc;
     const held = isDance(kc) ? danceHeld(kc - TD_BASE, ctx) : "";
     if (held && !status.includes(held)) status.push(held);
   }
@@ -457,6 +460,7 @@ function escapeHtml(s: string): string {
 function setKeyboard(info: KeyboardInfo | null) {
   preview = null;
   cached = false;
+  heldKeys.clear();
   if (info) {
     store.set("lastKeyboard", info);
   } else {
@@ -476,8 +480,8 @@ function setKeyboard(info: KeyboardInfo | null) {
   ctx = { tapDances: info.tapDances, combos: info.combos ?? [], custom: info.definition?.customKeycodes ?? [] };
   listPick = null;
   const hasList = listTabs(ctx).length > 0;
-  $("btn-list").hidden = !hasList;
-  if (!hasList && listView) toggleListView(false);
+  $("btn-list").hidden = cached || !hasList;
+  if ((cached || !hasList) && listView) toggleListView(false);
   const macros = parseMacros(info.macroBuffer ?? [], info.macroCount ?? 0);
   ctx.macroText = macros.map((m) => describeMacro(m, ctx));
   // Keyboards without friendly key names: call keys by what they type on layer 0.
@@ -1051,6 +1055,7 @@ async function main() {
   await listen<KeyboardInfo | null>("hud://keyboard", (e) => setKeyboard(e.payload));
   await listen<LiveState>("hud://state", (e) => {
     const prevTop = st.top;
+    heldKeys = updateHeldKeys(heldKeys, e.payload.pressed, (r, c) => resolve(r, c, activeMask()).kc);
     st = e.payload;
     if (preview !== null && st.top !== prevTop) preview = null;
     schedule();
