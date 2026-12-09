@@ -8,6 +8,15 @@ use serde::Serialize;
 
 use crate::engine::{Keymap, TapDance};
 
+/// One Vial combo: pressing `keys` together sends `output`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Combo {
+    pub index: u8,
+    pub keys: Vec<u16>,
+    pub output: u16,
+}
+
 pub const USAGE_PAGE: u16 = 0xFF60;
 pub const USAGE: u16 = 0x61;
 const REPORT: usize = 32;
@@ -35,6 +44,10 @@ const VIAL_QMK_SETTINGS_GET: u8 = 0x0A;
 const VIAL_DYNAMIC_ENTRY_OP: u8 = 0x0D;
 const DYNAMIC_GET_COUNTS: u8 = 0x00;
 const DYNAMIC_TAP_DANCE_GET: u8 = 0x01;
+const DYNAMIC_COMBO_GET: u8 = 0x03;
+/// Vial protocol from which tap dances and combos can be read (vial-gui:
+/// VIAL_PROTOCOL_DYNAMIC).
+pub const VIAL_PROTOCOL_DYNAMIC: u32 = 4;
 const QMK_SETTING_TAPPING_TERM: u16 = 7;
 
 // Optional firmware extension that reports the layer state
@@ -349,7 +362,39 @@ impl RawHid {
     /// Vial only answers matrix queries while unlocked; a locked keyboard
     /// echoes the request, which looks like "nothing pressed".
     pub fn vial_unlocked(&mut self) -> bool {
-        self.xfer(&[VIAL_PREFIX, VIAL_GET_UNLOCK_STATUS]).is_ok_and(|r| r[0] == 1)
+        self.vial_unlock_status().is_ok_and(|unlocked| unlocked)
+    }
+
+    /// Like `vial_unlocked`, but a keyboard that did not answer is an error
+    /// rather than "locked".
+    pub fn vial_unlock_status(&mut self) -> Result<bool, String> {
+        self.xfer(&[VIAL_PREFIX, VIAL_GET_UNLOCK_STATUS]).map(|r| r[0] == 1)
+    }
+
+    /// Combos set up in Vial (`dynamic_vial_combo_get`: status byte, then
+    /// four input keycodes and the output, little-endian). Empty slots are
+    /// left out; `index` is the slot number.
+    pub fn combos(&mut self) -> Vec<Combo> {
+        let Ok(r) = self.xfer(&[VIAL_PREFIX, VIAL_DYNAMIC_ENTRY_OP, DYNAMIC_GET_COUNTS]) else {
+            return vec![];
+        };
+        let count = r[1] as usize;
+        let mut out = vec![];
+        for i in 0..count {
+            let Ok(r) = self.xfer(&[VIAL_PREFIX, VIAL_DYNAMIC_ENTRY_OP, DYNAMIC_COMBO_GET, i as u8]) else {
+                break;
+            };
+            if r[0] != 0 {
+                break;
+            }
+            let w = |o: usize| u16::from_le_bytes([r[o], r[o + 1]]);
+            let keys: Vec<u16> = [w(1), w(3), w(5), w(7)].into_iter().filter(|&kc| kc != 0).collect();
+            let output = w(9);
+            if !keys.is_empty() && output != 0 {
+                out.push(Combo { index: i as u8, keys, output });
+            }
+        }
+        out
     }
 
     pub fn tap_dances(&mut self) -> Vec<TapDance> {
@@ -395,5 +440,98 @@ impl RawHid {
             layer_state: u32::from_le_bytes([r[5], r[6], r[7], r[8]]),
             default_layer: u32::from_le_bytes([r[9], r[10], r[11], r[12]]),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+
+    use super::*;
+
+    /// Answers Vial dynamic-entry requests from a table of combo slots.
+    struct FakeVial {
+        /// Each slot: status byte, four inputs, output.
+        slots: Vec<(u8, [u16; 4], u16)>,
+        replies: VecDeque<[u8; REPORT]>,
+        unlock: Option<u8>,
+    }
+
+    impl Transport for FakeVial {
+        fn write(&mut self, data: &[u8]) -> Result<usize, String> {
+            let req = &data[1..];
+            let mut r = [0u8; REPORT];
+            match (req[0], req[1], req[2]) {
+                (VIAL_PREFIX, VIAL_DYNAMIC_ENTRY_OP, DYNAMIC_GET_COUNTS) => {
+                    r[0] = 2; // tap dances
+                    r[1] = self.slots.len() as u8;
+                }
+                (VIAL_PREFIX, VIAL_DYNAMIC_ENTRY_OP, DYNAMIC_COMBO_GET) => {
+                    let (status, keys, output) = self.slots[req[3] as usize];
+                    r[0] = status;
+                    for (i, kc) in keys.iter().chain([output].iter()).enumerate() {
+                        r[1 + i * 2..3 + i * 2].copy_from_slice(&kc.to_le_bytes());
+                    }
+                }
+                (VIAL_PREFIX, VIAL_GET_UNLOCK_STATUS, _) => match self.unlock {
+                    Some(v) => r[0] = v,
+                    None => return Err("gone".into()),
+                },
+                _ => r[..REPORT.min(req.len())].copy_from_slice(&req[..REPORT.min(req.len())]),
+            }
+            self.replies.push_back(r);
+            Ok(data.len())
+        }
+
+        fn read_timeout(&mut self, buf: &mut [u8], _timeout_ms: i32) -> Result<usize, String> {
+            match self.replies.pop_front() {
+                Some(r) => {
+                    buf[..REPORT].copy_from_slice(&r);
+                    Ok(REPORT)
+                }
+                None => Ok(0),
+            }
+        }
+    }
+
+    fn vial(slots: Vec<(u8, [u16; 4], u16)>, unlock: Option<u8>) -> RawHid {
+        RawHid::with_transport(Box::new(FakeVial { slots, replies: VecDeque::new(), unlock }))
+    }
+
+    #[test]
+    fn combos_are_read_from_their_slots_and_empty_ones_left_out() {
+        let j = 0x0D;
+        let k = 0x0E;
+        let esc = 0x29;
+        let mut raw = vial(
+            vec![
+                (0, [j, k, 0, 0], esc),
+                (0, [0, 0, 0, 0], 0),      // unused slot
+                (0, [0x04, 0, 0x05, 0], 0x5221), // gaps between inputs; output MO(1)
+                (0, [j, 0, 0, 0], 0),      // no output: does nothing
+            ],
+            Some(1),
+        );
+        assert_eq!(
+            raw.combos(),
+            vec![
+                Combo { index: 0, keys: vec![j, k], output: esc },
+                Combo { index: 2, keys: vec![0x04, 0x05], output: 0x5221 },
+            ]
+        );
+    }
+
+    #[test]
+    fn combo_reading_stops_at_a_slot_the_keyboard_refuses() {
+        let mut raw = vial(vec![(0, [0x0D, 0x0E, 0, 0], 0x29), (1, [0x04, 0x05, 0, 0], 0x2A), (0, [0x06, 0x07, 0, 0], 0x2B)], Some(1));
+        assert_eq!(raw.combos(), vec![Combo { index: 0, keys: vec![0x0D, 0x0E], output: 0x29 }]);
+    }
+
+    #[test]
+    fn a_keyboard_that_does_not_answer_the_lock_question_is_not_called_locked() {
+        assert_eq!(vial(vec![], Some(1)).vial_unlock_status(), Ok(true));
+        assert_eq!(vial(vec![], Some(0)).vial_unlock_status(), Ok(false));
+        assert!(vial(vec![], None).vial_unlock_status().is_err());
+        assert!(!vial(vec![], None).vial_unlocked());
     }
 }

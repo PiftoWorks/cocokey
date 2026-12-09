@@ -13,7 +13,7 @@ use crate::definitions::Store;
 use crate::engine::{AutoMouse, AutoMouseRules, Engine, QmkAutoMouse, TapDance};
 use crate::keycode;
 use crate::pointer::{Target, TargetInfo};
-use crate::protocol::{self, DeviceInfo, RawHid};
+use crate::protocol::{self, Combo, DeviceInfo, RawHid, VIAL_PROTOCOL_DYNAMIC};
 
 const POLL: Duration = Duration::from_millis(8);
 const IDLE: Duration = Duration::from_millis(60);
@@ -39,6 +39,13 @@ const POINTER_REST: Duration = Duration::from_millis(200);
 /// matters when the keyboard (or the PC) is slow to answer: then it is asked
 /// less often instead of being kept busy.
 const SLOW_READ_SPACING: u32 = 4;
+/// While following a Vial keyboard, ask this often whether it is still
+/// unlocked. A keyboard that locks again (Vial's lock button, or a board that
+/// locks itself when plugged in again) answers matrix requests with zeros:
+/// nothing would show as pressed and the "unlock" hint would not come back.
+/// One extra request every few seconds, and none while the keyboard's own
+/// pointer is moving (see POINTER_POLL).
+const LOCK_CHECK: Duration = Duration::from_secs(3);
 
 /// Keyboards whose firmware turns on a mouse layer by itself when the
 /// built-in pointing device moves, and whether it does so out of the box.
@@ -101,6 +108,8 @@ pub struct KeyboardInfo {
     pub cols: usize,
     pub keymap: Vec<u16>,
     pub tap_dances: Vec<TapDance>,
+    /// Vial combos (empty for VIA keyboards).
+    pub combos: Vec<Combo>,
     pub tapping_term: u16,
     pub definition: Option<serde_json::Value>,
     pub matrix_available: bool,
@@ -167,6 +176,9 @@ struct Connection {
     errors: u32,
     firmware: Option<(u32, u32)>,
     last_unlock_check: Option<Instant>,
+    /// When we last asked a Vial keyboard that we follow whether it is still
+    /// unlocked (see LOCK_CHECK).
+    last_lock_check: Option<Instant>,
     /// Mouse layer rules for this keyboard (used when the user enables it).
     auto_mouse: Option<AutoMouse>,
     /// When the keyboard's own pointing device last moved, and when the
@@ -216,12 +228,59 @@ impl Connection {
         true
     }
 
-    /// One round of the worker loop: layer reports, the switch matrix (or the
-    /// unlock check) and the engine's timers.
+    /// Ask a followed Vial keyboard whether it is still unlocked this round?
+    /// Every LOCK_CHECK while its pointer rests; the first round only starts
+    /// the clock (the keyboard was just checked when it was loaded).
+    fn lock_check_due(&mut self, now: Instant) -> bool {
+        if self.info.vial_protocol.is_none() {
+            return false;
+        }
+        if self.last_pointer_move.is_some_and(|t| now.duration_since(t) < POINTER_REST) {
+            return false;
+        }
+        match self.last_lock_check {
+            Some(t) if now.duration_since(t) < LOCK_CHECK => false,
+            Some(_) => {
+                self.last_lock_check = Some(now);
+                true
+            }
+            None => {
+                self.last_lock_check = Some(now);
+                false
+            }
+        }
+    }
+
+    /// The keyboard locked again: stop reading the matrix (it would only read
+    /// as zeros) and go back to waiting for the unlock, which shows the hint
+    /// again. Keys still seen as held are let go here: when the lock is seen
+    /// before any zero read, a held layer key would otherwise stay on.
+    fn locked_again(&mut self, now: Instant) {
+        self.info.matrix_available = false;
+        self.last_unlock_check = Some(now);
+        for row in 0..self.matrix.len() {
+            for col in 0..self.info.cols {
+                if self.matrix[row] & (1 << col) != 0 {
+                    self.engine.key_up(row, col, now);
+                }
+            }
+            self.matrix[row] = 0;
+        }
+    }
+
+    /// One round of the worker loop: layer reports, the lock check, the
+    /// switch matrix (or the unlock check) and the engine's timers.
     fn poll(&mut self, now: Instant) {
         for r in self.raw.take_reports() {
             self.firmware = Some((r.layer_state, r.default_layer));
             self.engine.sync_from_firmware(r.layer_state, r.default_layer);
+        }
+        if self.info.matrix_available && self.lock_check_due(now) {
+            match self.raw.vial_unlock_status() {
+                Ok(true) => {}
+                Ok(false) => self.locked_again(now),
+                Err(_) => self.errors += 1,
+            }
         }
         if self.info.matrix_available {
             if self.matrix_due(now) {
@@ -233,10 +292,16 @@ impl Connection {
             // Locked in Vial: check now and then whether the user unlocked it.
             self.last_unlock_check = Some(now);
             if self.info.vial_protocol.is_some() {
-                if self.raw.vial_unlocked() {
-                    self.info.matrix_available = true;
-                } else if self.raw.via_protocol().is_err() {
-                    self.errors += 1;
+                // The answer also tells that the keyboard is still there. Asking
+                // for the VIA version instead would reset the matrix format,
+                // which Vial keyboards keep at the old one (see `load`).
+                match self.raw.vial_unlock_status() {
+                    Ok(true) => {
+                        self.info.matrix_available = true;
+                        self.last_lock_check = Some(now);
+                    }
+                    Ok(false) => {}
+                    Err(_) => self.errors += 1,
                 }
             } else if self.raw.via_protocol().is_err() {
                 self.errors += 1;
@@ -640,6 +705,20 @@ fn encoder_ids(def: &serde_json::Value) -> Vec<u8> {
     ids
 }
 
+/// Renumber the keycodes of tap dances and combos read from older firmware.
+fn current_keycodes(tap_dances: &mut [TapDance], combos: &mut [Combo]) {
+    for td in tap_dances {
+        for kc in [&mut td.on_tap, &mut td.on_hold, &mut td.on_double_tap, &mut td.on_tap_hold] {
+            *kc = keycode::from_legacy(*kc);
+        }
+    }
+    for c in combos {
+        for kc in c.keys.iter_mut().chain([&mut c.output]) {
+            *kc = keycode::from_legacy(*kc);
+        }
+    }
+}
+
 fn load(api: &HidApi, d: &DeviceInfo, store: &Store) -> Result<Connection, LoadError> {
     let mut raw = RawHid::open(api, &d.path)?;
     let via_protocol = raw.via_protocol()?;
@@ -663,15 +742,13 @@ fn load(api: &HidApi, d: &DeviceInfo, store: &Store) -> Result<Connection, LoadE
         None => via_protocol < 12,
     };
     let mut keymap = raw.read_keymap(layers, rows, cols)?;
-    let mut tap_dances = if vial.is_some() { raw.tap_dances() } else { vec![] };
+    let dynamic = vial.is_some_and(|(proto, _)| proto >= VIAL_PROTOCOL_DYNAMIC);
+    let mut tap_dances = if dynamic { raw.tap_dances() } else { vec![] };
+    let mut combos = if dynamic { raw.combos() } else { vec![] };
     if legacy_keycodes {
         // Older firmware numbers some keycodes differently; use one numbering everywhere.
         keymap.codes.iter_mut().for_each(|kc| *kc = keycode::from_legacy(*kc));
-        for td in &mut tap_dances {
-            for kc in [&mut td.on_tap, &mut td.on_hold, &mut td.on_double_tap, &mut td.on_tap_hold] {
-                *kc = keycode::from_legacy(*kc);
-            }
-        }
+        current_keycodes(&mut tap_dances, &mut combos);
     }
     let tapping_term = if vial.is_some() { raw.tapping_term().unwrap_or(200) } else { 200 };
     let (macro_count, macro_buffer) = raw.read_macros().unwrap_or_default();
@@ -719,6 +796,7 @@ fn load(api: &HidApi, d: &DeviceInfo, store: &Store) -> Result<Connection, LoadE
         cols,
         keymap: keymap.codes,
         tap_dances,
+        combos,
         tapping_term,
         definition,
         matrix_available,
@@ -739,6 +817,7 @@ fn load(api: &HidApi, d: &DeviceInfo, store: &Store) -> Result<Connection, LoadE
         errors: 0,
         firmware: firmware.map(|r| (r.layer_state, r.default_layer)),
         last_unlock_check: None,
+        last_lock_check: None,
         auto_mouse,
         last_pointer_move: None,
         last_matrix_read: None,
@@ -775,6 +854,13 @@ mod tests {
         matrix_requests: RefCell<Vec<u64>>,
         /// Keys held: (row, col, from ms, until ms).
         held: RefCell<Vec<(usize, usize, u64, u64)>>,
+        /// The keyboard is locked in Vial: matrix requests come back as an
+        /// echo (no keys) and the unlock status says locked.
+        locked: Cell<bool>,
+        /// The unlock status request fails (no answer).
+        lock_answer_fails: Cell<bool>,
+        /// When each unlock status request arrived (ms).
+        lock_checks: RefCell<Vec<u64>>,
     }
 
     impl Default for Log {
@@ -785,6 +871,9 @@ mod tests {
                 read_ms: Cell::new(0),
                 matrix_requests: RefCell::new(vec![]),
                 held: RefCell::new(vec![]),
+                locked: Cell::new(false),
+                lock_answer_fails: Cell::new(false),
+                lock_checks: RefCell::new(vec![]),
             }
         }
     }
@@ -802,7 +891,16 @@ mod tests {
             let mut reply = [0u8; 32];
             let n = req.len().min(32);
             reply[..n].copy_from_slice(&req[..n]);
-            if req[0] == 0x02 && req[1] == 0x03 {
+            if req[0] == 0xFE && req[1] == 0x05 {
+                self.log.lock_checks.borrow_mut().push(self.log.now_ms.get());
+                if self.log.lock_answer_fails.get() {
+                    return Err("no answer".into());
+                }
+                reply = [0u8; 32];
+                reply[0] = u8::from(!self.log.locked.get());
+            } else if req[0] == 0x02 && req[1] == 0x03 && self.log.locked.get() {
+                self.log.matrix_requests.borrow_mut().push(self.log.now_ms.get());
+            } else if req[0] == 0x02 && req[1] == 0x03 {
                 let now = self.log.now_ms.get();
                 self.log.matrix_requests.borrow_mut().push(now);
                 let offset = req[2] as usize;
@@ -852,6 +950,7 @@ mod tests {
             cols: COLS,
             keymap: codes,
             tap_dances: vec![],
+            combos: vec![],
             tapping_term: 200,
             definition: None,
             matrix_available: true,
@@ -872,6 +971,7 @@ mod tests {
             errors: 0,
             firmware: None,
             last_unlock_check: None,
+            last_lock_check: None,
             auto_mouse: None,
             last_pointer_move: None,
             last_matrix_read: None,
@@ -1141,5 +1241,103 @@ mod tests {
         assert!(body.contains(&wanted), "PointerMoved does not reach Connection::pointer_moved");
         let report = ["product_id:conn.info.device.product_id,", "pointer:true,"].concat();
         assert!(body.contains(&report), "the tracked keyboard's pointer movement is not reported");
+    }
+
+    /// The stand-in keyboard as a Vial keyboard that is unlocked.
+    fn vial_connection(log: Rc<Log>) -> Connection {
+        let mut c = connection(log);
+        c.info.vial_protocol = Some(6);
+        c
+    }
+
+    #[test]
+    fn a_vial_keyboard_that_locks_again_goes_back_to_the_unlock_hint() {
+        // MO(1) held the whole time; the keyboard locks at 1 s and is unlocked again at 8 s.
+        let log = Rc::new(Log::default());
+        log.held.borrow_mut().push((0, 0, 0, u64::MAX));
+        let mut c = vial_connection(log.clone());
+        run(&mut c, &log, 1000, |_| false, |_| {});
+        assert_eq!(c.engine.layer_state & 0b10, 0b10, "MO(1) is held");
+        log.locked.set(true);
+        let mut locked_seen = None;
+        run_at(&mut c, &log, (125..1000).map(|i| i * 8), |_| false, |c| {
+            if locked_seen.is_none() && !c.info.matrix_available {
+                locked_seen = Some(log.now_ms.get());
+            }
+        });
+        let seen = locked_seen.expect("the lock was never noticed");
+        assert!(seen <= 1000 + LOCK_CHECK.as_millis() as u64 + 8, "noticed only at {seen} ms");
+        assert!(c.matrix.iter().all(|&row| row == 0), "keys still shown as pressed");
+        assert_eq!(c.engine.layer_state & 0b10, 0, "the held layer stayed on after the lock");
+        // Unlocked again: the matrix is followed again within UNLOCK_CHECK.
+        log.locked.set(false);
+        let mut back = None;
+        run_at(&mut c, &log, (1000..1400).map(|i| i * 8), |_| false, |c| {
+            if back.is_none() && c.info.matrix_available {
+                back = Some(log.now_ms.get());
+            }
+        });
+        let back = back.expect("tracking never came back");
+        assert!(back <= 8000 + UNLOCK_CHECK.as_millis() as u64 + 8, "came back only at {back} ms");
+        // The same key, not its neighbour: waiting for the unlock must not change how the matrix is read.
+        assert_eq!(c.matrix[..2], [1, 0], "matrix read differently after the lock");
+        assert_eq!(c.engine.layer_state & 0b10, 0b10, "MO(1) is held again");
+    }
+
+    #[test]
+    fn a_lock_seen_before_any_empty_read_lets_go_of_the_held_keys() {
+        // The keyboard locks just before the round that asks (3 s): the
+        // matrix is never read as empty, so the held MO(1) must be let go here.
+        let log = Rc::new(Log::default());
+        log.held.borrow_mut().push((0, 0, 0, u64::MAX));
+        let mut c = vial_connection(log.clone());
+        run(&mut c, &log, 3000, |_| false, |_| {});
+        assert_eq!(c.engine.layer_state & 0b10, 0b10, "MO(1) is held");
+        log.locked.set(true);
+        run_at(&mut c, &log, [3000], |_| false, |_| {});
+        assert!(!c.info.matrix_available, "the lock was not seen at 3 s");
+        assert!(c.matrix.iter().all(|&row| row == 0), "keys still shown as pressed");
+        assert_eq!(c.engine.layer_state & 0b10, 0, "the held layer stayed on after the lock");
+    }
+
+    #[test]
+    fn the_lock_is_asked_every_few_seconds_and_never_while_the_pointer_moves() {
+        let log = Rc::new(Log::default());
+        let mut c = vial_connection(log.clone());
+        run(&mut c, &log, 10_000, |_| false, |_| {});
+        assert_eq!(log.lock_checks.borrow().len(), 3, "lock checks in 10 s: {:?}", log.lock_checks.borrow());
+        // The resting pace of matrix reads is unchanged.
+        assert_eq!(requests_between(&log, 0, 1000), 125);
+
+        let log = Rc::new(Log::default());
+        let mut c = vial_connection(log.clone());
+        run(&mut c, &log, 10_000, |_| true, |_| {});
+        assert!(log.lock_checks.borrow().is_empty(), "asked while the pointer moved: {:?}", log.lock_checks.borrow());
+    }
+
+    #[test]
+    fn a_lock_question_left_unanswered_does_not_count_as_locked() {
+        let log = Rc::new(Log::default());
+        log.lock_answer_fails.set(true);
+        let mut c = vial_connection(log.clone());
+        run(&mut c, &log, 10_000, |_| false, |c| assert!(c.info.matrix_available));
+        assert_eq!(log.lock_checks.borrow().len(), 3);
+    }
+
+    #[test]
+    fn via_keyboards_are_never_asked_about_the_lock() {
+        let log = Rc::new(Log::default());
+        let mut c = connection(log.clone());
+        run(&mut c, &log, 10_000, |_| false, |_| {});
+        assert!(log.lock_checks.borrow().is_empty());
+    }
+
+    #[test]
+    fn combos_from_older_firmware_use_the_current_keycodes() {
+        let mut tds = [TapDance { on_tap: 0x00F0, on_hold: 0x5001, on_double_tap: 0, on_tap_hold: 0, term_ms: 200 }];
+        let mut combos = [Combo { index: 0, keys: vec![0x0D, 0x00F0], output: 0x5001 }];
+        current_keycodes(&mut tds, &mut combos);
+        assert_eq!((tds[0].on_tap, tds[0].on_hold), (0x00CD, 0x5201));
+        assert_eq!(combos[0], Combo { index: 0, keys: vec![0x0D, 0x00CD], output: 0x5201 });
     }
 }
