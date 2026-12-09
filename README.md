@@ -75,10 +75,10 @@ Start CoCoKey and connect the keyboard; it is picked up automatically.
 
 Vial and CoCoKey share the same USB interface, and every reply on it reaches
 every program that has it open. CoCoKey therefore stops talking to the
-keyboard while the Vial or VIA desktop app is running and reloads the keymap
-when it closes. If you use a web configurator (Vial web, VIA web, Remap), choose **Pause**
-from the tray menu before editing and **Reload keymap** afterwards; browsers
-cannot be detected.
+keyboard (and lets go of it) within a fraction of a second after the Vial or
+VIA desktop app starts, and reloads the keymap when it closes. If you use a web
+configurator (Vial web, VIA web, Remap), choose **Pause** from the tray menu
+before editing and **Resume** afterwards; browsers cannot be detected.
 
 ## Building
 
@@ -165,9 +165,9 @@ CoCoKey（ココキー）は、キーボードがいまどのレイヤーにい�
 - 設定の「Windows の起動時に開く」をオンにすると、サインインしたときに CoCoKey が開きます（最初はオフです）。
 - 設定かタスクトレイのメニューで「押したキーを強調表示」をオンにすると、キー全体が暗くなり、
   押しているキーだけが光ります。
-- Vial（デスクトップ版）の起動中は通信を止め、閉じるとキー配列を読み直します。
+- Vial・VIA（デスクトップ版）を起動するとすぐに通信を止め、閉じるとキー配列を読み直します。
   ブラウザで動く設定ツール（Vial / VIA / Remap）で編集するときは、タスクトレイのメニューから「一時停止」を選び、
-  編集が終わったら「キー配列を読み直す」を選んでください。
+  編集が終わったら「再開」を選んでください。
 
 ### 入手とアンインストール
 
