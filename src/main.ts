@@ -283,6 +283,7 @@ function render() {
   hud.classList.toggle("no-switches", !showSwitches);
 
   const standard = showingStandard();
+  if (listView && !listHasRoom()) toggleListView(false);
   renderList(listView && !standard && !!kb && !!layout && !awaitingDefinition());
   const glow = applyGlow(standard);
   if (standard) {
@@ -728,6 +729,8 @@ function wireZoom() {
     wrap.classList.remove("panning");
   });
   new ResizeObserver(() => sizeBoard(boardAspect)).observe(wrap);
+  // A short window hides the switch list's place; close the list there too.
+  matchMedia("(max-height: 240px)").addEventListener("change", () => schedule());
 }
 
 /** Switch "highlight pressed keys" (from the settings menu or the tray) and remember it. */
@@ -742,6 +745,7 @@ function setHighlight(on: boolean) {
 function applyKeysOnly() {
   $("hud").classList.toggle("keys-only", keysOnly);
   sizeBoard(boardAspect);
+  schedule();
 }
 
 function applyPin() {
@@ -801,6 +805,11 @@ function renderMacroView() {
       );
     });
   view.innerHTML = cards.length ? cards.join("") : `<p class="none">${t("macro.none")}</p>`;
+}
+
+/** The list sits in the switch list's place; where that place is not shown (same rules as styles.css), neither is the list. */
+function listHasRoom(): boolean {
+  return !keysOnly && showSwitches && !matchMedia("(max-height: 240px)").matches;
 }
 
 /** Open or close the tap dance / combo list below the board. */

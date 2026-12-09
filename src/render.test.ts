@@ -57,6 +57,16 @@ describe("combo marks and lighting on the board", () => {
     expect(svg.innerHTML).toMatch(/class="key cat-alpha\s+lit" data-key="0,2"/);
     expect(svg.innerHTML.match(/class="mark"/g)).toHaveLength(2);
   });
+
+  it("draws only the actions on a 1u tap dance key, through the board drawing", () => {
+    const svg = { setAttribute: () => {}, innerHTML: "" } as unknown as SVGSVGElement;
+    const key = { row: 0, col: 0, x: 0, y: 0, w: 1, h: 1, name: "TD" } as KeyView["key"];
+    renderBoard(svg, { width: 1, height: 1, keys: [], captions: [] } as never, [
+      { key, label: label(0x5700, ctx), inherited: false, pressed: false },
+    ]);
+    const lines = [...svg.innerHTML.matchAll(/font-size="[\d.]+">([^<]*)<\/text>/g)].map((m) => m[1]);
+    expect(lines).toEqual(["L1", "押す間", "Esc"]);
+  });
 });
 
 // Source text for the wiring checks (vitest hands CSS imports over empty).
@@ -78,9 +88,38 @@ describe("tap dance / combo list: wiring", () => {
     expect(css).toMatch(/\.tool\[hidden\] \{\s*display: none;\s*\}/);
   });
 
-  it("takes the place of the switch list, so the board does not move when it opens", () => {
+  it("swaps with the switch list: one hidden while the other shows", () => {
     expect(css).toMatch(/#hud\.list-mode #switches \{\s*display: none;\s*\}/);
     expect(css).toMatch(/#list-view\[hidden\] \{\s*display: none;\s*\}/);
+  });
+
+  it("is exactly as tall as the switch list, so the board keeps its size and place", () => {
+    const block = (sel: string) => css.match(new RegExp(`\\n${sel} \\{([^}]*)\\}`))?.[1] ?? "";
+    const height = (body: string) => body.match(/\n\s*height: (\d+)px;/)?.[1];
+    const sw = block("#switches"), list = block("#list-view");
+    expect(height(sw)).toBeDefined();
+    expect(height(list)).toBe(height(sw));
+    for (const body of [sw, list]) expect(body).toMatch(/flex: 0 0 auto;/);
+    // No size that follows the window (a percentage or a min / max) on the list.
+    expect(list).not.toMatch(/min-height|max-height|height: \d+%/);
+    // The rows scroll inside the box; the box never grows with them.
+    expect(list).toMatch(/overflow: hidden;/);
+    expect(css).toMatch(/#list-view \.rows \{[^}]*overflow: auto;/);
+  });
+
+  it("is not offered where the switch list has no room (keys only, list turned off, short window)", () => {
+    for (const mode of ["keys-only", "no-switches"]) {
+      expect(css).toMatch(new RegExp(`#hud\\.${mode} #list-view,\\s*#hud\\.${mode} #btn-list[,\\s][^{]*\\{\\s*display: none;`));
+    }
+    expect(css).toMatch(/@media \(max-height: 240px\) \{\s*#switches,\s*#list-view,\s*#btn-list \{\s*display: none;/);
+    // Closed in those modes too, so no key stays lit by a list that cannot be seen.
+    expect(mainTs).toMatch(/if \(listView && !listHasRoom\(\)\) toggleListView\(false\);/);
+    expect(mainTs).toMatch(/function listHasRoom\(\)[^}]*!keysOnly && showSwitches && !matchMedia\("\(max-height: 240px\)"\)\.matches/);
+  });
+
+  it("keeps the list while the last keymap is shown for an unplugged keyboard", () => {
+    // setKeyboard(null) reads the saved keymap back; the button only goes when nothing was saved.
+    expect(mainTs).toMatch(/if \(!info\) \{\s*layout = null;\s*\$\("btn-list"\)\.hidden = true;\s*if \(listView\) toggleListView\(false\);/);
   });
 
   it("opens with a short movement, none when the PC asks for less motion", () => {

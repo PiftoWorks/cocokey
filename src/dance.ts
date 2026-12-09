@@ -142,5 +142,5 @@ export function listHtml(tab: ListTab, pick: ListPick | null, ctx: Context): str
       `<table><thead><tr><th></th><th>${esc(t("list.keys"))}</th><th>${esc(t("list.output"))}</th></tr></thead>` +
       `<tbody>${rows.join("")}</tbody></table>`;
   }
-  return `<div class="tabs" role="tablist">${tabs}</div>${table}`;
+  return `<div class="tabs" role="tablist">${tabs}</div><div class="rows">${table}</div>`;
 }
