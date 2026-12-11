@@ -174,6 +174,14 @@ impl Engine {
         self.auto_mouse_active
     }
 
+    /// Turn the mouse layer off if it is on, keeping the rule for later (the
+    /// keyboard locked: what would end it can no longer be seen).
+    pub fn leave_auto_mouse(&mut self) {
+        if self.auto_mouse_active {
+            self.auto_mouse_off();
+        }
+    }
+
     /// Highest layer that is currently on (default layer included).
     pub fn top_layer(&self) -> u8 {
         let all = self.layer_state | self.default_layer;
@@ -737,6 +745,26 @@ mod tests {
         assert_eq!(e.top_layer(), 2);
         e.key_down(0, 3, ms(t, 50));
         assert_eq!(e.top_layer(), 0);
+    }
+
+    #[test]
+    fn leaving_the_mouse_layer_keeps_the_rule_and_other_layers() {
+        let mut e = engine();
+        e.set_auto_mouse(Some(AutoMouse { layer: 2, rules: AutoMouseRules::UntilUnmappedKey }));
+        let t = Instant::now();
+        // Layer 2 turned on some other way, not by the pointer: left alone.
+        e.layer_state = 0b100;
+        e.leave_auto_mouse();
+        assert_eq!(e.top_layer(), 2);
+        e.layer_state = 0;
+        e.pointer_moved(1, 0, 0, t);
+        assert!(e.auto_mouse_active());
+        e.leave_auto_mouse();
+        assert!(!e.auto_mouse_active());
+        assert_eq!(e.top_layer(), 0);
+        // The rule stays: the pointer turns the layer on again.
+        e.pointer_moved(1, 0, 0, ms(t, 100));
+        assert_eq!(e.top_layer(), 2);
     }
 
     // 1 row x 3 cols, 3 layers, QMK auto mouse on layer 2 (blocked by layer 1):

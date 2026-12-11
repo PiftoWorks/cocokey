@@ -204,9 +204,13 @@ struct Connection {
 
 impl Connection {
     /// The keyboard's own pointing device moved (seen through Raw Input).
+    /// While locked in Vial the keys cannot be read, so the mouse layer is
+    /// not guessed from the pointer either.
     fn pointer_moved(&mut self, dx: i32, dy: i32, dw: i32, now: Instant) {
         self.last_pointer_move = Some(now);
-        self.engine.pointer_moved(dx, dy, dw, now);
+        if self.info.matrix_available {
+            self.engine.pointer_moved(dx, dy, dw, now);
+        }
     }
 
     /// A key of this keyboard went down (Raw Input): the next round reads the
@@ -266,10 +270,12 @@ impl Connection {
     /// The keyboard locked again: stop reading the matrix (it would only read
     /// as zeros) and go back to waiting for the unlock, which shows the hint
     /// again. Keys still seen as held are let go here: when the lock is seen
-    /// before any zero read, a held layer key would otherwise stay on.
+    /// before any zero read, a held layer key would otherwise stay on. So is
+    /// the mouse layer: the key that would end it can no longer be seen.
     fn locked_again(&mut self, now: Instant) {
         self.info.matrix_available = false;
         self.last_unlock_check = Some(now);
+        self.engine.leave_auto_mouse();
         for row in 0..self.matrix.len() {
             for col in 0..self.info.cols {
                 if self.matrix[row] & (1 << col) != 0 {
@@ -1427,6 +1433,61 @@ mod tests {
         for (vendor_id, product_id) in [(0x303A, 0x4044), (0x4D59, 0x0300), (0x5957, 0x0100), (0x1727, 0x0014), (0xFEED, 0xBCAD)] {
             assert!(auto_mouse_for(vendor_id, product_id, 8, 200).is_some(), "{vendor_id:04X}:{product_id:04X} lost its mouse layer");
         }
+    }
+
+    /// The stand-in Vial keyboard with a mouse layer (layer 1) that turns on
+    /// as soon as its pointer moves.
+    fn mouse_layer_connection(log: Rc<Log>, rules: AutoMouseRules) -> Connection {
+        let mut c = vial_connection(log);
+        let am = AutoMouse { layer: 1, rules };
+        c.auto_mouse = Some(am);
+        c.engine.set_auto_mouse(Some(am));
+        c
+    }
+
+    fn qmk_rules() -> AutoMouseRules {
+        AutoMouseRules::Qmk(QmkAutoMouse {
+            threshold: 0,
+            timeout: Duration::from_millis(650),
+            delay: Duration::ZERO,
+            blocked_layers: 0,
+            mouse_keys: &[],
+        })
+    }
+
+    #[test]
+    fn the_trackball_of_a_locked_keyboard_does_not_switch_to_the_mouse_layer() {
+        // Locked from the start (as plugged in): the HUD cannot read the keys,
+        // so it must not guess layers from the trackball either.
+        let log = Rc::new(Log::default());
+        log.locked.set(true);
+        let mut c = mouse_layer_connection(log.clone(), qmk_rules());
+        c.info.matrix_available = false;
+        run_at(&mut c, &log, (0..250).map(|i| i * 8), |_| true, |c| {
+            assert!(!c.engine.auto_mouse_active(), "mouse layer on at {} ms while locked", log.now_ms.get());
+            assert_eq!(c.engine.layer_state & 0b10, 0, "layer 1 on at {} ms while locked", log.now_ms.get());
+        });
+        // Unlocked: the trackball switches it again (the rule itself works).
+        log.locked.set(false);
+        let mut on = false;
+        run_at(&mut c, &log, (250..800).map(|i| i * 8), |_| true, |c| on |= c.engine.auto_mouse_active());
+        assert!(c.info.matrix_available, "the unlock was not seen");
+        assert!(on, "the mouse layer never turned on after the unlock");
+    }
+
+    #[test]
+    fn a_keyboard_that_locks_leaves_its_mouse_layer() {
+        // A mouse layer that stays on until another key is pressed (no timeout):
+        // when the keyboard locks no key can be seen any more, so leave it here.
+        let log = Rc::new(Log::default());
+        let mut c = mouse_layer_connection(log.clone(), AutoMouseRules::UntilUnmappedKey);
+        run_at(&mut c, &log, (0..13).map(|i| i * 8), |t| t < 40, |_| {});
+        assert!(c.engine.auto_mouse_active(), "the mouse layer did not turn on");
+        log.locked.set(true);
+        run_at(&mut c, &log, (13..1000).map(|i| i * 8), |_| false, |_| {});
+        assert!(!c.info.matrix_available, "the lock was not seen");
+        assert!(!c.engine.auto_mouse_active(), "the mouse layer stayed on after the lock");
+        assert_eq!(c.engine.layer_state & 0b10, 0, "layer 1 stayed on after the lock");
     }
 
     #[test]
