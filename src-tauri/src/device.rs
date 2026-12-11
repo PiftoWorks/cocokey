@@ -92,11 +92,8 @@ fn auto_mouse_for(vendor_id: u16, product_id: u16, layers: usize, tapping_term: 
         // default; layers 1-2 (scroll) switch it off. SCRL_MO is a mouse key.
         (0x1727, 0x0014 | 0x0011) => (qmk(4, 0, 650, 0b110, &[(0x7E04, 0x7E04)]), true),
         (0x1727, 0x0013) => (qmk(4, 0, 650, 0b110, &[]), true),
-        // Bastard Keyboards Charybdis / Dilemma (threshold 10). Off until
-        // turned on in Argos. Its pointer mode keys count as mouse keys.
-        (0xA8F8, 0x1832 | 0x1836) => (qmk(4, 10, 650, 0, &[(0x7E00, 0x7E20)]), false),
-        (0xA8F8, 0x1833 | 0x1834 | 0x1837) => (qmk(3, 10, 650, 0, &[(0x7E00, 0x7E20)]), false),
-        (0xA8F8, 0x1835) => (qmk(2, 10, 650, 0, &[(0x7E00, 0x7E20)]), false),
+        // Bastard Keyboards Charybdis / Dilemma (A8F8:1832-1837) are not listed:
+        // their stock Vial firmware does not switch to a mouse layer.
         // torabo-tsuki (Vial): off by default, layer 1, 100 ms, threshold 10.
         // KC_NO and modifiers count as mouse keys.
         (0xFEED, 0xBCAD) => (qmk(1, 10, 100, 0, &[(0x0000, 0x0000), (0x00E0, 0x00E7)]), false),
@@ -1417,6 +1414,19 @@ mod tests {
         let mut c = connection(log.clone());
         run(&mut c, &log, 10_000, |_| false, |_| {});
         assert!(log.lock_checks.borrow().is_empty());
+    }
+
+    #[test]
+    fn charybdis_and_dilemma_have_no_mouse_layer_to_follow() {
+        // Their stock Vial firmware does not switch to a mouse layer: following
+        // the trackball made the HUD show layer 3 while the keyboard stayed put.
+        for product_id in 0x1832..=0x1837u16 {
+            assert!(auto_mouse_for(0xA8F8, product_id, 8, 200).is_none(), "A8F8:{product_id:04X} still follows a mouse layer");
+        }
+        // The other keyboards keep theirs.
+        for (vendor_id, product_id) in [(0x303A, 0x4044), (0x4D59, 0x0300), (0x5957, 0x0100), (0x1727, 0x0014), (0xFEED, 0xBCAD)] {
+            assert!(auto_mouse_for(vendor_id, product_id, 8, 200).is_some(), "{vendor_id:04X}:{product_id:04X} lost its mouse layer");
+        }
     }
 
     #[test]

@@ -28,8 +28,8 @@ configure: plug in a Vial or VIA keyboard and the HUD draws it.
   dimmed.
 - **Mouse layers** — keyboards that jump to a mouse layer when their built-in
   trackball or trackpoint moves are followed too: Svalboard, Keyball, cocot,
-  Charybdis / Dilemma, torabo-tsuki and mtk64erp. Where the keyboard ships with
-  the feature off, switch it on for that keyboard in the menu.
+  torabo-tsuki and mtk64erp. Where the keyboard ships with the feature off,
+  switch it on for that keyboard in the menu.
 - Resize by dragging any edge or corner, move by dragging the top bar,
   adjustable opacity, click-through mode, per-keyboard layer names.
 
@@ -158,7 +158,7 @@ CoCoKey（ココキー）は、キーボードがいまどのレイヤーにい�
   コンボに使うキーには角に番号が付き、組めるキーが光ります。M の隣のボタンで一覧を開けます。
 - Svalboard は指ごとのクラスタ配置で表示します。
 - トラックボールを動かすとマウスレイヤーに切り替わるキーボード（Svalboard・Keyball・
-  cocot・Charybdis / Dilemma・torabo-tsuki・mtk64erp）は、その切り替わりにも追従します。
+  cocot・torabo-tsuki・mtk64erp）は、その切り替わりにも追従します。
   キーボード側の初期設定でこの機能がオフの機種は、メニューでオンにしてください。
 - 上部をドラッグで移動、縁や角のドラッグで拡大縮小。不透明度、クリック透過、
   レイヤー名の変更に対応しています。
