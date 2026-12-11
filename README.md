@@ -30,6 +30,8 @@ configure: plug in a Vial or VIA keyboard and the HUD draws it.
   trackball or trackpoint moves are followed too: Svalboard, Keyball, cocot,
   torabo-tsuki and mtk64erp. Where the keyboard ships with the feature off,
   switch it on for that keyboard in the menu.
+- **When it cannot follow** (keyboard locked in Vial, paused, Vial open, not
+  connected), the board is dimmed and says why in its middle.
 - Resize by dragging any edge or corner, move by dragging the top bar,
   adjustable opacity, click-through mode, per-keyboard layer names.
 
@@ -160,6 +162,8 @@ CoCoKey（ココキー）は、キーボードがいまどのレイヤーにい�
 - トラックボールを動かすとマウスレイヤーに切り替わるキーボード（Svalboard・Keyball・
   cocot・torabo-tsuki・mtk64erp）は、その切り替わりにも追従します。
   キーボード側の初期設定でこの機能がオフの機種は、メニューでオンにしてください。
+- レイヤーを追えないとき（Vial でロック中・一時停止中・Vial の起動中・未接続）は、
+  キーボードの図が薄くなり、図の真ん中に理由が出ます。
 - 上部をドラッグで移動、縁や角のドラッグで拡大縮小。不透明度、クリック透過、
   レイヤー名の変更に対応しています。
 - 設定の「Windows の起動時に開く」をオンにすると、サインインしたときに CoCoKey が開きます（最初はオフです）。

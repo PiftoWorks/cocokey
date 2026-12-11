@@ -15,6 +15,7 @@ import { describeMacro, parseMacros } from "./macros";
 import { renderBoard, type KeyView, type Part } from "./render";
 import { createStore } from "./settings";
 import { standardLabel, standardLayout, type StandardKind, type StandardLayout } from "./standard";
+import { applyStop, stopReason, type StopReason } from "./stopped";
 
 interface DeviceInfo {
   path: string;
@@ -252,6 +253,16 @@ function applyGlow(standard: boolean): boolean {
   return on;
 }
 
+/** Dim the board and show why it is stopped, or take both away. */
+function showStop(reason: StopReason | null, quiet = false) {
+  applyStop({ hud: $("hud"), plate: $("stop-plate") }, reason, quiet);
+}
+
+function showStopBadge() {
+  $("layer-num").textContent = t("stop.badge");
+  $("layer-num").className = "layer-stopped";
+}
+
 function renderStandard(glow: boolean) {
   if (standardCache?.kind !== standardKind) standardCache = { kind: standardKind, layout: standardLayout(standardKind) };
   const lay = standardCache.layout;
@@ -281,6 +292,7 @@ function render() {
   hud.classList.toggle("macro-mode", macroView);
   $("macro-view").hidden = !macroView;
   if (macroView) {
+    showStop(null);
     renderMacroView();
     return;
   }
@@ -293,23 +305,30 @@ function render() {
   renderList(listView && !standard && !!kb && !!layout && !awaitingDefinition());
   const glow = applyGlow(standard);
   if (standard) {
+    showStop(null);
     renderStandard(glow);
     return;
   }
+  // Locked, paused, Vial open or not connected: said on the board itself.
+  const stop = stopReason({ connected: st.connected, cached, paused: st.paused, notice: st.notice });
+  showStop(stop, preview !== null || editingParts);
   const empty = $("empty");
   $("switches").hidden = !kb;
   const board = document.getElementById("board") as unknown as SVGSVGElement;
   if (!kb || !layout || awaitingDefinition()) {
-    empty.hidden = false;
+    // The plate says why when stopped; otherwise the layout file, or still looking.
+    empty.hidden = stop !== null;
     empty.textContent =
       st.notice?.startsWith("definition-missing:") ? t("st.needDefinition").replace("{name}", st.notice.slice(19))
-      : st.notice === "configurator-running" ? t("st.vial")
-      : st.paused ? t("st.paused")
       // Other notices are connection errors from the app side; they are not shown.
       : t("st.searching");
     board.innerHTML = "";
     $("switches").innerHTML = "";
-    $("layer-num").textContent = "–";
+    if (stop) showStopBadge();
+    else {
+      $("layer-num").textContent = "–";
+      $("layer-num").className = "layer-color-0";
+    }
     $("layer-name").textContent = "";
     $("chips").innerHTML = "";
     $("status").textContent = "";
@@ -319,8 +338,11 @@ function render() {
 
   const shown = shownLayer();
   const mask = activeMask();
-  $("layer-num").textContent = `L${shown}`;
-  $("layer-num").className = `layer-color-${shown % 8}`;
+  if (stop && preview === null) showStopBadge();
+  else {
+    $("layer-num").textContent = `L${shown}`;
+    $("layer-num").className = `layer-color-${shown % 8}`;
+  }
   const nameEl = $("layer-name");
   if (!nameEl.isContentEditable) nameEl.textContent = layerName(shown) || (shown === 0 ? t("base") : "");
 
@@ -343,7 +365,7 @@ function render() {
     if (held && !status.includes(held)) status.push(held);
   }
   if (preview !== null && !editingParts) status.push(t("tip.preview"));
-  else if (!cached) {
+  else if (!cached && !stop) {
     status.push(st.source === "firmware" ? t("src.firmware") : t("src.keys"));
     if (st.autoMouse) status.push(t("st.automouse"));
   }
@@ -999,6 +1021,10 @@ function wire() {
   $("layer-num").onclick = () => {
     preview = null;
     schedule();
+  };
+  // The plate on a paused board: same as switching pause off in the menu.
+  $("stop-plate").onclick = (e) => {
+    if ((e.target as Element).closest('button[data-act="resume"]')) invoke("set_paused", { paused: false });
   };
   $("chips").onclick = (e) => {
     const b = (e.target as HTMLElement).closest("button[data-layer]") as HTMLElement | null;
