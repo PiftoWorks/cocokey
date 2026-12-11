@@ -77,6 +77,21 @@ let kb: KeyboardInfo | null = null;
 /** Showing the keymap remembered from the last connection. */
 let cached = false;
 let st: LiveState = { connected: false, layerState: 0, defaultLayer: 1, top: 0, source: "", pressed: [], autoMouse: false, paused: false, notice: null };
+let connectingUntil = 0;
+let connectingTimer: ReturnType<typeof setTimeout> | undefined;
+
+function beginConnecting() {
+  if (st.connected && !cached) return;
+  if (connectingUntil > Date.now()) return;
+  connectingUntil = Date.now() + 3000;
+  if (connectingTimer) clearTimeout(connectingTimer);
+  connectingTimer = setTimeout(() => {
+    connectingUntil = 0;
+    connectingTimer = undefined;
+    schedule();
+  }, 3000);
+  schedule();
+}
 let devices: DeviceInfo[] = [];
 let layout: Layout | null = null;
 let ctx: Context = { tapDances: [], custom: [] };
@@ -310,7 +325,7 @@ function render() {
     return;
   }
   // Locked, paused, Vial open or not connected: said on the board itself.
-  const stop = stopReason({ connected: st.connected, cached, paused: st.paused, notice: st.notice });
+  const stop = stopReason({ connected: st.connected, cached, paused: st.paused, notice: st.notice, connectingUntil });
   showStop(stop, preview !== null || editingParts);
   const empty = $("empty");
   $("switches").hidden = !kb;
@@ -491,6 +506,7 @@ function setKeyboard(info: KeyboardInfo | null) {
     cached = info !== null;
   }
   kb = info;
+  if (info && st.connected) connectingUntil = 0;
   if (!info) {
     layout = null;
     $("btn-list").hidden = true;
@@ -629,7 +645,9 @@ function buildMenu() {
     schedule();
   };
   ($("m-pause") as HTMLInputElement).onchange = (e) => {
-    invoke("set_paused", { paused: (e.target as HTMLInputElement).checked });
+    const paused = (e.target as HTMLInputElement).checked;
+    if (!paused) beginConnecting();
+    invoke("set_paused", { paused });
   };
   const dev = document.getElementById("m-device") as HTMLSelectElement | null;
   if (dev) dev.onchange = () => invoke("select_device", { path: dev.value });
@@ -1024,7 +1042,10 @@ function wire() {
   };
   // The plate on a paused board: same as switching pause off in the menu.
   $("stop-plate").onclick = (e) => {
-    if ((e.target as Element).closest('button[data-act="resume"]')) invoke("set_paused", { paused: false });
+    if ((e.target as Element).closest('button[data-act="resume"]')) {
+      beginConnecting();
+      invoke("set_paused", { paused: false });
+    }
   };
   $("chips").onclick = (e) => {
     const b = (e.target as HTMLElement).closest("button[data-layer]") as HTMLElement | null;
@@ -1083,6 +1104,7 @@ async function main() {
     const prevTop = st.top;
     heldKeys = updateHeldKeys(heldKeys, e.payload.pressed, (r, c) => resolve(r, c, activeMask()).kc);
     st = e.payload;
+    if (st.connected && !cached) connectingUntil = 0;
     if (preview !== null && st.top !== prevTop) preview = null;
     schedule();
   });
@@ -1105,6 +1127,10 @@ async function main() {
   });
   // Switched from the tray menu (and the echo of our own changes).
   await listen<boolean>("hud://highlight", (e) => setHighlight(e.payload === true));
+  await listen<boolean>("hud://paused", (e) => {
+    if (e.payload === false) beginConnecting();
+    else connectingUntil = 0;
+  });
   // Only the tray check mark depends on this; never hold up start-up for it.
   invoke("set_highlight", { enabled: highlight }).catch(() => {});
   await getCurrentWebview().onDragDropEvent(async (e) => {

@@ -6,7 +6,7 @@ import { t } from "./i18n";
  * plate in its middle says why and the layer badge reads "stopped", so this is
  * seen without hovering the top bar.
  */
-export type StopReason = "locked" | "vial" | "paused" | "offline";
+export type StopReason = "locked" | "vial" | "paused" | "connecting" | "offline";
 
 /** On #hud while stopped: dims the board (styles.css). */
 export const STOP_CLASS = "stopped";
@@ -18,6 +18,9 @@ export interface StopInput {
   /** Not talking to the keyboard: paused by the user, or Vial / VIA is open. */
   paused: boolean;
   notice: string | null;
+  /** End of the short connection attempt after Resume, in milliseconds. */
+  connectingUntil?: number;
+  now?: number;
 }
 
 /** Why the board is not following the keyboard right now, or null. */
@@ -25,9 +28,13 @@ export function stopReason(i: StopInput): StopReason | null {
   // A keyboard waiting for its layout file has its own message (#empty).
   if (i.notice?.startsWith("definition-missing:")) return null;
   if (i.notice === "configurator-running") return "vial";
-  if (i.paused) return "paused";
-  if (!i.connected || i.cached) return "offline";
-  if (i.notice === "matrix-locked") return "locked";
+  const connecting = (i.connectingUntil ?? 0) > (i.now ?? Date.now());
+  if (i.paused && !connecting) return "paused";
+  if (i.connected && i.notice === "matrix-locked") return "locked";
+  if (!i.connected || i.cached) {
+    if (i.notice !== "disconnected" && connecting) return "connecting";
+    return "offline";
+  }
   return null;
 }
 
@@ -41,6 +48,7 @@ export function plateHtml(reason: StopReason): string {
     reason === "locked" ? title(t("stop.locked")) + line(t("stop.unlock"))
     : reason === "paused" ? title(t("st.paused")) + `<button type="button" data-act="resume">${esc(t("stop.resume"))}</button>`
     : reason === "vial" ? title(t("stop.vial"))
+    : reason === "connecting" ? `<span class="connecting"><span class="spinner" aria-hidden="true"></span>${title(t("stop.connecting"))}</span>`
     : title(t("stop.offline")) + line(t("st.searching"));
   return `<div class="plate">${body}</div>`;
 }

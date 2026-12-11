@@ -54,6 +54,22 @@ describe("why the board is stopped", () => {
     // The keyboard event comes before the state: one frame of a cached keymap with a fresh state.
     expect(stopReason(away(sent.following))).toBe("offline");
   });
+
+  it("shows connecting just after Resume, clears on connection, and falls back after three seconds", () => {
+    const resumed = { ...away(sent.userPaused), connectingUntil: 4000, now: 1000 };
+    expect(stopReason(resumed)).toBe("connecting");
+    expect(stopReason({ ...resumed, paused: false, now: 3999 })).toBe("connecting");
+    const v = view();
+    applyStop(v, stopReason(resumed));
+    expect(v.plate.innerHTML).toContain("Connecting…");
+    expect(v.plate.innerHTML).toContain('aria-hidden="true"');
+    applyStop(v, stopReason({ ...live(sent.following), connectingUntil: 4000, now: 1500 }));
+    expect(v.plate.hidden).toBe(true);
+    expect(stopReason({ ...resumed, paused: false, now: 4000 })).toBe("offline");
+    expect(stopReason({ ...resumed, paused: false, notice: "disconnected" })).toBe("offline");
+    expect(stopReason({ ...resumed, notice: "configurator-running" })).toBe("vial");
+    expect(stopReason({ ...resumed, connected: true, cached: false, notice: "matrix-locked" })).toBe("locked");
+  });
 });
 
 describe("what the plate says", () => {
@@ -64,7 +80,7 @@ describe("what the plate says", () => {
     );
     expect(plateHtml("vial")).toBe('<div class="plate"><b class="title">Resumes when Vial is closed</b></div>');
     expect(plateHtml("offline")).toBe(
-      '<div class="plate"><b class="title">Not connected</b><span class="line">Looking for a Vial keyboard…</span></div>',
+      '<div class="plate"><b class="title">Not connected</b><span class="line">Looking for a keyboard…</span></div>',
     );
   });
 
@@ -76,10 +92,20 @@ describe("what the plate says", () => {
       '"stop.resume": "再開",',
       '"stop.vial": "Vial を閉じると再開します",',
       '"stop.offline": "未接続",',
+      '"stop.connecting": "接続中…",',
+      '"st.searching": "キーボードを探しています…",',
+      '"st.searching": "Looking for a keyboard…",',
       '"stop.badge": "Stopped",',
     ]) {
       expect(i18n).toContain(line);
     }
+  });
+
+  it("uses the same short search message on the plate and the empty screen", () => {
+    expect(plateHtml("offline")).toContain("Looking for a keyboard…");
+    expect(mainTs).toContain(': t("st.searching");');
+    expect(i18n).not.toContain("Looking for a Vial keyboard");
+    expect(i18n).not.toContain("Vial 対応キーボードを探しています");
   });
 });
 
@@ -160,6 +186,11 @@ describe("wired into the window", () => {
     );
   });
 
+  it("spins only when motion is allowed", () => {
+    expect(css).toMatch(/#stop-plate \.spinner \{[^}]*animation: connecting-spin 0\.8s linear infinite;/);
+    expect(css).toMatch(/@media \(prefers-reduced-motion: reduce\) \{[\s\S]*?#stop-plate \.spinner \{\s*animation: none;/);
+  });
+
   it("writes 'stopped' in vermilion where the layer number was", () => {
     expect(css).toMatch(/#layer-num\.layer-stopped \{[^}]*color: var\(--accent\);/);
     expect(mainTs).toMatch(/function showStopBadge\(\) \{\s*\$\("layer-num"\)\.textContent = t\("stop\.badge"\);\s*\$\("layer-num"\)\.className = "layer-stopped";/);
@@ -167,7 +198,7 @@ describe("wired into the window", () => {
 
   it("decides on every frame from the live state and the remembered keymap", () => {
     // `cached` is what setKeyboard(null) set when it fell back to the last keymap.
-    expect(mainTs).toContain("const stop = stopReason({ connected: st.connected, cached, paused: st.paused, notice: st.notice });");
+    expect(mainTs).toContain("const stop = stopReason({ connected: st.connected, cached, paused: st.paused, notice: st.notice, connectingUntil });");
     expect(mainTs).toContain("showStop(stop, preview !== null || editingParts);");
     // The macro list and the standard keyboard are not the tracked board.
     expect(mainTs).toMatch(/if \(macroView\) \{\s*showStop\(null\);\s*renderMacroView\(\);/);
@@ -186,8 +217,11 @@ describe("wired into the window", () => {
 
   it("resumes from the plate's button like the pause switch in the menu", () => {
     expect(mainTs).toMatch(
-      /\$\("stop-plate"\)\.onclick = \(e\) => \{\s*if \(\(e\.target as Element\)\.closest\('button\[data-act="resume"\]'\)\) invoke\("set_paused", \{ paused: false \}\);/,
+      /\$\("stop-plate"\)\.onclick = \(e\) => \{\s*if \(\(e\.target as Element\)\.closest\('button\[data-act="resume"\]'\)\) \{\s*beginConnecting\(\);\s*invoke\("set_paused", \{ paused: false \}\);/,
     );
+    expect(mainTs).toContain('await listen<boolean>("hud://paused", (e) => {');
+    expect(mainTs).toContain('if (e.payload === false) beginConnecting();');
+    expect(mainTs).toContain('connectingTimer = setTimeout(() => {');
   });
 
   it("offers the mouse layer switch only for keyboards with a mouse layer rule", () => {
