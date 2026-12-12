@@ -16,7 +16,7 @@ import { renderBoard, type KeyView, type Part } from "./render";
 import { createStore } from "./settings";
 import { standardLabel, standardLayout, type StandardKind, type StandardLayout } from "./standard";
 import { applyStop, stopReason, type StopReason } from "./stopped";
-import { readUpdateCheck, saveUpdateCheck, sendUpdateCheck } from "./update-check";
+import { noteToShow, readUpdateCheck, saveUpdateCheck, sendUpdateCheck } from "./update-check";
 
 interface DeviceInfo {
   path: string;
@@ -143,6 +143,9 @@ let keyOpacity = store.get("keyOpacity", 1);
 let highlight = readHighlight(store);
 /** "Check for updates". The app sends nothing until it is told this. */
 let updateCheck = readUpdateCheck(store);
+/** The version in the "newer version" note on screen, and the ones closed. */
+let updateNote: string | null = null;
+const closedNotes = new Set<string>();
 /** "Start with Windows". Kept by the app side, not in the window's storage. */
 const callApp: Call = (cmd, args) => invoke(cmd, args);
 const autostart = new AutostartSwitch(callApp, showAutostart);
@@ -489,6 +492,41 @@ function toast(text: string) {
   el.textContent = text;
   $("hud").appendChild(el);
   setTimeout(() => el.remove(), 4000);
+}
+
+/** "A newer version is out": lies over the bottom of the window until closed.
+ * The app decides when (once per version); the window is never raised. */
+function showUpdateNote(version: string) {
+  document.getElementById("update-note")?.remove();
+  updateNote = version;
+  const el = document.createElement("div");
+  el.id = "update-note";
+  el.setAttribute("role", "status");
+  const text = document.createElement("span");
+  text.className = "text";
+  text.textContent = t("update.available").replace("{v}", version);
+  const get = document.createElement("button");
+  get.className = "get";
+  get.textContent = t("update.download");
+  get.onclick = () => {
+    invoke("open_download_page").catch(() => {});
+    closeUpdateNote(version);
+  };
+  const close = document.createElement("button");
+  close.className = "close";
+  close.textContent = "×";
+  close.title = t("update.close");
+  close.setAttribute("aria-label", t("update.close"));
+  close.onclick = () => closeUpdateNote(version);
+  el.append(text, get, close);
+  $("hud").appendChild(el);
+}
+
+function closeUpdateNote(version: string) {
+  closedNotes.add(version);
+  updateNote = null;
+  document.getElementById("update-note")?.remove();
+  invoke("dismiss_update_notice", { version }).catch(() => {});
 }
 
 function escapeHtml(s: string): string {
@@ -1142,6 +1180,11 @@ async function main() {
   });
   // Only the tray check mark depends on this; never hold up start-up for it.
   invoke("set_highlight", { enabled: highlight }).catch(() => {});
+  // Before the setting goes to the app: no answer can come earlier.
+  await listen<string>("hud://update-available", (e) => {
+    const version = noteToShow(updateCheck, updateNote, closedNotes, e.payload);
+    if (version) showUpdateNote(version);
+  });
   void sendUpdateCheck(invoke, updateCheck);
   await getCurrentWebview().onDragDropEvent(async (e) => {
     if (e.payload.type !== "drop") return;

@@ -1208,6 +1208,87 @@ body {
   z-index: 20;
 }
 
+/* ------------------------------------------------- newer version note */
+
+/* Lies over the bottom of the window; nothing else moves (#09 toast). */
+#update-note {
+  position: absolute;
+  left: 50%;
+  bottom: 14px;
+  transform: translateX(-50%);
+  /* left: 50% alone would leave it half the window to grow in. */
+  width: max-content;
+  max-width: calc(100% - 16px);
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 4px 4px 12px;
+  border-radius: 8px;
+  background: rgba(var(--panel-rgb), 0.97);
+  border: 1px solid var(--line);
+  font-size: 13px;
+  white-space: nowrap;
+  z-index: 21;
+  animation: update-note-in 200ms ease-out;
+}
+
+#update-note .text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+#update-note button {
+  flex: none;
+  font: inherit;
+  border: none;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+#update-note .get {
+  padding: 3px 12px;
+  background: var(--accent);
+  color: #fff;
+  font-weight: 700;
+}
+
+#update-note .close {
+  padding: 3px 7px;
+  background: transparent;
+  color: var(--text);
+}
+
+#update-note .get:hover {
+  filter: brightness(1.1);
+}
+
+#update-note .close:hover {
+  background: var(--legend);
+}
+
+#update-note button:active {
+  transform: scale(0.96);
+}
+
+@keyframes update-note-in {
+  from {
+    opacity: 0;
+    transform: translate(-50%, 6px);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, 0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #update-note {
+    animation: none;
+  }
+}
+
 /* ---------------------------------------------------------------- warning */
 
 #warn {

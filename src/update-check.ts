@@ -18,6 +18,28 @@ export function saveUpdateCheck(store: Store, on: boolean): void {
 
 type Invoke = (cmd: string, args: Record<string, unknown>) => Promise<unknown>;
 
+/** `MAJOR.MINOR.PATCH` only; anything else from the event is not shown. */
+export function noteVersion(value: unknown): string | null {
+  return typeof value === "string" && /^\d{1,9}\.\d{1,9}\.\d{1,9}$/.test(value) ? value : null;
+}
+
+/**
+ * The version to put in the "newer version" note, or null. The app tells the
+ * window again each day the version is out (also while the note is up, or
+ * after it was closed and the close could not be saved); the window shows it
+ * once, and not at all with the setting off.
+ */
+export function noteToShow(
+  on: boolean,
+  showing: string | null,
+  closed: ReadonlySet<string>,
+  value: unknown,
+): string | null {
+  const v = noteVersion(value);
+  if (!on || v === null || v === showing || closed.has(v)) return null;
+  return v;
+}
+
 /** Never fails: the window works the same if the app cannot be told. */
 export async function sendUpdateCheck(invoke: Invoke, on: boolean): Promise<void> {
   try {
