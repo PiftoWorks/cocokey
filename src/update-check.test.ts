@@ -53,7 +53,7 @@ describe("check for updates: telling the app", () => {
 describe("check for updates: wiring", () => {
   it("tells the app the saved choice at start-up", () => {
     expect(mainTs).toContain("let updateCheck = readUpdateCheck(store);");
-    expect(mainTs).toContain("void sendUpdateCheck(invoke, updateCheck);");
+    expect(mainTs).toContain("await sendUpdateCheck(invoke, updateCheck);");
   });
 
   it("has a switch in the settings menu that saves and sends", () => {
@@ -99,10 +99,22 @@ describe("newer version note: wiring", () => {
     const main = mainTs.slice(mainTs.indexOf("async function main()"));
     const listenAt = main.indexOf('await listen<string>("hud://update-available"');
     expect(listenAt).toBeGreaterThan(0);
-    expect(listenAt).toBeLessThan(main.indexOf("void sendUpdateCheck(invoke, updateCheck);"));
+    expect(listenAt).toBeLessThan(main.indexOf("await sendUpdateCheck(invoke, updateCheck);"));
     expect(mainTs).toMatch(
       /await listen<string>\("hud:\/\/update-available", \(e\) => \{\s*const version = noteToShow\(updateCheck, updateNote, closedNotes, e\.payload\);\s*if \(version\) showUpdateNote\(version\);\s*\}\);/,
     );
+  });
+
+  it("asks for a missed note after the listener and setting are ready", () => {
+    const main = mainTs.slice(mainTs.indexOf("async function main()"));
+    const listener = main.indexOf('await listen<string>("hud://update-available"');
+    const setting = main.indexOf("await sendUpdateCheck(invoke, updateCheck);");
+    const pending = main.indexOf('invoke<string | null>("pending_update_notice")');
+    expect(listener).toBeGreaterThan(0);
+    expect(setting).toBeGreaterThan(listener);
+    expect(pending).toBeGreaterThan(setting);
+    expect(main).toContain("noteToShow(updateCheck, updateNote, closedNotes, pendingVersion)");
+    expect(main).toContain("if (pendingNote) showUpdateNote(pendingNote);");
   });
 
   it("sets the text, not HTML, and the button opens the fixed page and closes the note", () => {

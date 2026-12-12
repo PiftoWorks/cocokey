@@ -35,6 +35,8 @@ struct AppState {
     /// The same choice, read when an answer names a newer version (the user
     /// may have turned it off while the request was on its way).
     update_on: AtomicBool,
+    /// Last window note, kept through a webview reload until it is dismissed.
+    pending_update: Mutex<Option<String>>,
 }
 
 #[derive(serde::Serialize)]
@@ -128,6 +130,9 @@ fn apply_highlight(app: &AppHandle, enabled: bool) {
 #[tauri::command]
 fn set_update_check(app: AppHandle, enabled: bool) {
     app.state::<AppState>().update_on.store(enabled, Ordering::Relaxed);
+    if !enabled {
+        *app.state::<AppState>().pending_update.lock().unwrap() = None;
+    }
     let _ = app.state::<AppState>().update_check.lock().unwrap().send(enabled);
 }
 
@@ -147,37 +152,61 @@ fn window_seen(app: &AppHandle) -> bool {
 /// An answer named a newer version (runs on the update-check thread). Tells
 /// the user once; never shows, raises or moves the window.
 fn tell_update(app: &AppHandle, version: &str) {
-    let on = app.state::<AppState>().update_on.load(Ordering::Relaxed);
-    let file = told_file(app);
-    let told = file.as_deref().and_then(update_notice::read_told);
-    let remember = || {
-        if let Some(f) = &file {
-            if let Err(e) = update_notice::save_told(f, version) {
-                eprintln!("update notice: {e}");
+    struct AppWake<'a>(&'a AppHandle);
+    impl update_notice::Wake for AppWake<'_> {
+        fn enabled(&mut self) -> bool {
+            self.0.state::<AppState>().update_on.load(Ordering::Relaxed)
+        }
+        fn told(&mut self) -> Option<String> {
+            told_file(self.0).as_deref().and_then(update_notice::read_told)
+        }
+        fn window_seen(&mut self) -> bool { window_seen(self.0) }
+        fn pending(&mut self, version: &str) {
+            *self.0.state::<AppState>().pending_update.lock().unwrap() = Some(version.into());
+        }
+        fn cancel_pending(&mut self, version: &str) {
+            let state = self.0.state::<AppState>();
+            let mut pending = state.pending_update.lock().unwrap();
+            if pending.as_deref() == Some(version) { *pending = None; }
+        }
+        fn emit(&mut self, version: &str) -> Result<(), ()> {
+            if !self.enabled() {
+                self.cancel_pending(version);
+                return Err(());
+            }
+            self.0.emit("hud://update-available", version).map_err(|_| ())
+        }
+        fn notify(&mut self, version: &str) -> bool { update_notice::notify(japanese(), version) }
+        fn remember(&mut self, version: &str) {
+            if let Some(f) = told_file(self.0) {
+                if let Err(e) = update_notice::save_told(&f, version) {
+                    eprintln!("update notice: {e}");
+                }
             }
         }
-    };
-    match update_notice::step(on, told.as_deref(), version, window_seen(app)) {
-        update_notice::Step::Nothing => {}
-        update_notice::Step::Window => {
-            let _ = app.emit("hud://update-available", version);
-            remember();
-        }
-        update_notice::Step::Notification => {
-            if update_notice::notify(japanese(), version) {
-                remember();
-            } else {
-                // Notifications are off: the note waits in the window until
-                // the user closes it (remembered then).
-                let _ = app.emit("hud://update-available", version);
-            }
-        }
+    }
+    update_notice::tell(&mut AppWake(app), version);
+}
+
+/// The webview asks after installing its listener, including after a reload.
+#[tauri::command]
+fn pending_update_notice(app: AppHandle) -> Option<String> {
+    let state = app.state::<AppState>();
+    if !state.update_on.load(Ordering::Relaxed) { return None; }
+    let pending = state.pending_update.lock().unwrap().clone()?;
+    if told_file(&app).as_deref().and_then(update_notice::read_told).as_deref() == Some(&pending) {
+        None
+    } else {
+        Some(pending)
     }
 }
 
 /// The note in the window was closed, or its button pressed.
 #[tauri::command]
 fn dismiss_update_notice(app: AppHandle, version: String) {
+    let state = app.state::<AppState>();
+    let mut pending = state.pending_update.lock().unwrap();
+    if pending.as_deref() == Some(&version) { *pending = None; }
     if let Some(f) = told_file(&app) {
         if let Err(e) = update_notice::save_told(&f, &version) {
             eprintln!("update notice: {e}");
@@ -403,6 +432,7 @@ pub fn run() {
                 paused: AtomicBool::new(false),
                 update_check: Mutex::new(update_check::spawn(move |version| tell_update(&notice_app, version))),
                 update_on: AtomicBool::new(false),
+                pending_update: Mutex::new(None),
             });
             build_tray(&handle)?;
             Ok(())
@@ -433,6 +463,7 @@ pub fn run() {
             set_autostart,
             set_update_check,
             dismiss_update_notice,
+            pending_update_notice,
             open_download_page
         ])
         .run(tauri::generate_context!())

@@ -29,7 +29,7 @@ pub fn page_url(japanese: bool) -> &'static str {
 pub enum Step {
     /// The setting is off, or the user was told about this version already.
     Nothing,
-    /// Show the note in the window (and remember the version).
+    /// Show the note in the window until it is dismissed.
     Window,
     /// Try a Windows notification; if it will not be seen, the note waits in
     /// the window until the user closes it.
@@ -45,6 +45,48 @@ pub fn step(on: bool, told: Option<&str>, version: &str, window_seen: bool) -> S
     } else {
         Step::Notification
     }
+}
+
+/// Reads the switch again immediately before either kind of presentation.
+/// A window note stays pending until the window explicitly dismisses it.
+pub trait Wake {
+    fn enabled(&mut self) -> bool;
+    fn told(&mut self) -> Option<String>;
+    fn window_seen(&mut self) -> bool;
+    fn pending(&mut self, version: &str);
+    fn cancel_pending(&mut self, version: &str);
+    fn emit(&mut self, version: &str) -> Result<(), ()>;
+    fn notify(&mut self, version: &str) -> bool;
+    fn remember(&mut self, version: &str);
+}
+
+pub fn tell(wake: &mut impl Wake, version: &str) {
+    let on = wake.enabled();
+    let told = wake.told();
+    let seen = wake.window_seen();
+    match step(on, told.as_deref(), version, seen) {
+        Step::Nothing => {}
+        Step::Window => emit_note(wake, version),
+        Step::Notification => {
+            if !wake.enabled() { return; }
+            if wake.notify(version) {
+                if wake.enabled() { wake.remember(version); }
+            } else {
+                emit_note(wake, version);
+            }
+        }
+    }
+}
+
+fn emit_note(wake: &mut impl Wake, version: &str) {
+    if !wake.enabled() { return; }
+    wake.pending(version);
+    if !wake.enabled() {
+        wake.cancel_pending(version);
+        return;
+    }
+    // The pending value also covers a successful emit with no JS listener.
+    if wake.emit(version).is_err() { return; }
 }
 
 /// A file that cannot be read counts as "not told yet": telling twice is
@@ -196,6 +238,74 @@ pub fn open_page(japanese: bool) {
 mod tests {
     use super::*;
 
+    struct FakeWake {
+        on: bool,
+        turn_off_at: Option<&'static str>,
+        fail_emit: bool,
+        seen: bool,
+        events: Vec<&'static str>,
+        pending: Option<String>,
+        told: Option<String>,
+    }
+
+    impl FakeWake {
+        fn new(seen: bool) -> Self {
+            Self { on: true, turn_off_at: None, fail_emit: false, seen, events: vec![], pending: None, told: None }
+        }
+        fn event(&mut self, name: &'static str) {
+            self.events.push(name);
+            if self.turn_off_at == Some(name) { self.on = false; }
+        }
+    }
+
+    impl Wake for FakeWake {
+        fn enabled(&mut self) -> bool { self.event("enabled"); self.on }
+        fn told(&mut self) -> Option<String> { self.event("told"); self.told.clone() }
+        fn window_seen(&mut self) -> bool { self.event("window"); self.seen }
+        fn pending(&mut self, version: &str) { self.event("pending"); self.pending = Some(version.into()); }
+        fn cancel_pending(&mut self, version: &str) {
+            self.event("cancel_pending");
+            if self.pending.as_deref() == Some(version) { self.pending = None; }
+        }
+        fn emit(&mut self, _: &str) -> Result<(), ()> {
+            self.event("emit");
+            if self.fail_emit { Err(()) } else { Ok(()) }
+        }
+        fn notify(&mut self, _: &str) -> bool { self.event("notify"); true }
+        fn remember(&mut self, version: &str) { self.event("remember"); self.told = Some(version.into()); }
+    }
+
+    #[test]
+    fn switching_off_after_lookup_stops_both_ways_of_telling() {
+        for seen in [true, false] {
+            for off_at in ["window", "pending"] {
+                if off_at == "pending" && !seen { continue; }
+                let mut wake = FakeWake::new(seen);
+                wake.turn_off_at = Some(off_at);
+                tell(&mut wake, "0.2.0");
+                assert!(!wake.events.contains(&"emit") && !wake.events.contains(&"notify"), "{:?}", wake.events);
+                assert!(!wake.events.contains(&"remember"));
+                assert_eq!(wake.pending, None);
+            }
+        }
+    }
+
+    #[test]
+    fn failed_or_unreceived_window_event_remains_pending_until_dismissed() {
+        let mut wake = FakeWake::new(true);
+        wake.fail_emit = true;
+        tell(&mut wake, "0.2.0");
+        assert!(wake.events.contains(&"emit"));
+        assert!(!wake.events.contains(&"remember"));
+        assert_eq!(wake.pending.as_deref(), Some("0.2.0"));
+        // An event can also succeed without a listener during a reload.
+        wake.fail_emit = false;
+        wake.events.clear();
+        tell(&mut wake, "0.2.0");
+        assert_eq!(wake.pending.as_deref(), Some("0.2.0"));
+        assert_eq!(wake.told, None);
+    }
+
     #[test]
     fn the_user_is_told_once_per_version_and_never_with_the_setting_off() {
         assert_eq!(step(true, None, "0.2.0", true), Step::Window);
@@ -249,42 +359,22 @@ mod tests {
         assert!(x.contains("<audio silent=\"true\"/>"), "{x}");
     }
 
-    /// lib.rs: the setting is kept for the answer, and each step does what the
-    /// table says (the note in the window is remembered at once; after a
-    /// notification only when Windows will show it).
+    /// lib.rs connects the app state to the tested delivery logic.
     #[test]
     fn the_app_follows_the_steps() {
         let lib: String = include_str!("lib.rs").split_whitespace().collect();
         assert!(lib.contains("app.state::<AppState>().update_on.store(enabled,Ordering::Relaxed);"), "setting not kept");
         let tell = lib.split("fntell_update(").nth(1).unwrap().split("#[tauri::command]").next().unwrap();
-        assert!(
-            tell.contains("update_notice::step(on,told.as_deref(),version,window_seen(app))"),
-            "the step is not asked: {tell}"
-        );
-        assert!(tell.contains("update_notice::Step::Nothing=>{}"), "{tell}");
-        assert!(
-            tell.contains("update_notice::Step::Window=>{let_=app.emit(\"hud://update-available\",version);remember();}"),
-            "{tell}"
-        );
-        assert!(
-            tell.contains("ifupdate_notice::notify(japanese(),version){remember();}else{"),
-            "remembered although Windows did not show it: {tell}"
-        );
-        let fallback = tell
-            .split("ifupdate_notice::notify(japanese(),version){remember();}else{")
-            .nth(1)
-            .unwrap()
-            .split('}')
-            .next()
-            .unwrap();
-        assert!(fallback.contains("let_=app.emit(\"hud://update-available\",version);"), "no note when off: {fallback}");
-        assert!(!fallback.contains("remember()"), "remembered before the user saw it: {fallback}");
+        assert!(tell.contains("update_notice::tell(&mutAppWake(app),version);"), "{tell}");
+        assert!(tell.contains(".emit(\"hud://update-available\",version).map_err(|_|())"), "{tell}");
+        assert!(tell.contains("pending_update.lock().unwrap()=Some(version.into());"), "{tell}");
+        assert!(lib.contains("fnpending_update_notice(app:AppHandle)->Option<String>"));
         let seen = lib.split("fnwindow_seen(").nth(1).unwrap().split("fntell_update(").next().unwrap();
         for part in ["w.is_visible().unwrap_or(false)", "!w.is_minimized().unwrap_or(true)", "!app.state::<AppState>().click_through.load(Ordering::Relaxed)"] {
             assert!(seen.contains(part), "window_seen lacks {part}: {seen}");
         }
         let handlers = lib.split("generate_handler![").nth(1).unwrap().split(']').next().unwrap();
-        for cmd in ["dismiss_update_notice", "open_download_page"] {
+        for cmd in ["dismiss_update_notice", "pending_update_notice", "open_download_page"] {
             assert!(handlers.split(',').any(|h| h == cmd), "{cmd} not registered");
         }
         // The window never asks to be raised or moved for the note.

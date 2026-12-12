@@ -1185,7 +1185,11 @@ async function main() {
     const version = noteToShow(updateCheck, updateNote, closedNotes, e.payload);
     if (version) showUpdateNote(version);
   });
-  void sendUpdateCheck(invoke, updateCheck);
+  await sendUpdateCheck(invoke, updateCheck);
+  // An event sent during a webview reload may have had no listener.
+  const pendingVersion = await invoke<string | null>("pending_update_notice").catch(() => null);
+  const pendingNote = noteToShow(updateCheck, updateNote, closedNotes, pendingVersion);
+  if (pendingNote) showUpdateNote(pendingNote);
   await getCurrentWebview().onDragDropEvent(async (e) => {
     if (e.payload.type !== "drop") return;
     const file = e.payload.paths.find((p) => p.toLowerCase().endsWith(".json"));
