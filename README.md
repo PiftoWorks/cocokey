@@ -119,9 +119,14 @@ CoCoKey talks to the keyboard over the VIA raw HID interface
 - To tell which keyboard you typed on last, CoCoKey listens to raw keyboard
   input. It only keeps the set of keys that are held right now; nothing is
   recorded or saved.
-- The only network access is downloading a VIA keyboard's layout definition
-  from VIA's public catalog (`usevia.app`), by the keyboard's USB id. Nothing
-  else is sent.
+- When it starts and once a day while it runs, CoCoKey asks
+  `api.piftoworks.com` whether a newer version exists. The request carries only
+  the CoCoKey version, the OS and the CPU type (for example `0.1.0`, `windows`,
+  `x86_64`); nothing about your keyboard or what you type is sent. Turn
+  **Check for updates** off in the settings to stop it.
+- When a VIA keyboard's layout definition is not on the PC yet, CoCoKey
+  downloads it from VIA's public catalog (`usevia.app`) by the keyboard's USB id.
+- Nothing else is sent.
 
 ## Limitations
 
@@ -193,8 +198,12 @@ CoCoKey（ココキー）は、キーボードがいまどのレイヤーにい�
 - キーボードには何も書き込みません。
 - 最後に打ったキーボードを見分けるために、キーボードの入力を受け取っています。
   受け取るのは「いま押されているキー」だけで、入力を記録・保存することはありません。
-- 通信は、VIA のキーボードの配置データを VIA の公開カタログ（`usevia.app`）から
-  USB の ID で取得するときだけです。ほかには何も送りません。
+- 起動時と起動中の 1 日 1 回、新しいバージョンがあるかを `api.piftoworks.com` に問い合わせます。
+  送るのは CoCoKey のバージョンと OS・CPU の種類（例: `0.1.0`・`windows`・`x86_64`）だけです。
+  キーボードの情報や入力した内容は送りません。設定の「更新の確認」をオフにすると問い合わせません。
+- VIA のキーボードの配置データが PC にないときは、VIA の公開カタログ（`usevia.app`）から
+  USB の ID で取得します。
+- ほかには何も送りません。
 
 ### できないこと
 
