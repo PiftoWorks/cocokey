@@ -8,6 +8,7 @@ mod notices;
 mod pointer;
 mod protocol;
 mod update_check;
+mod update_notice;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
@@ -31,6 +32,9 @@ struct AppState {
     paused: AtomicBool,
     /// "Check for updates" in the settings menu; the window saves the choice.
     update_check: Mutex<Sender<bool>>,
+    /// The same choice, read when an answer names a newer version (the user
+    /// may have turned it off while the request was on its way).
+    update_on: AtomicBool,
 }
 
 #[derive(serde::Serialize)]
@@ -123,7 +127,69 @@ fn apply_highlight(app: &AppHandle, enabled: bool) {
 /// "Check for updates". Nothing is sent to the server before this arrives.
 #[tauri::command]
 fn set_update_check(app: AppHandle, enabled: bool) {
+    app.state::<AppState>().update_on.store(enabled, Ordering::Relaxed);
     let _ = app.state::<AppState>().update_check.lock().unwrap().send(enabled);
+}
+
+fn told_file(app: &AppHandle) -> Option<std::path::PathBuf> {
+    app.path().app_config_dir().ok().map(|d| d.join(update_notice::FILE))
+}
+
+/// The window is on the screen and takes clicks (not in the tray, not
+/// minimised, not click-through).
+fn window_seen(app: &AppHandle) -> bool {
+    let Some(w) = app.get_webview_window("main") else { return false };
+    w.is_visible().unwrap_or(false)
+        && !w.is_minimized().unwrap_or(true)
+        && !app.state::<AppState>().click_through.load(Ordering::Relaxed)
+}
+
+/// An answer named a newer version (runs on the update-check thread). Tells
+/// the user once; never shows, raises or moves the window.
+fn tell_update(app: &AppHandle, version: &str) {
+    let on = app.state::<AppState>().update_on.load(Ordering::Relaxed);
+    let file = told_file(app);
+    let told = file.as_deref().and_then(update_notice::read_told);
+    let remember = || {
+        if let Some(f) = &file {
+            if let Err(e) = update_notice::save_told(f, version) {
+                eprintln!("update notice: {e}");
+            }
+        }
+    };
+    match update_notice::step(on, told.as_deref(), version, window_seen(app)) {
+        update_notice::Step::Nothing => {}
+        update_notice::Step::Window => {
+            let _ = app.emit("hud://update-available", version);
+            remember();
+        }
+        update_notice::Step::Notification => {
+            if update_notice::notify(japanese(), version) {
+                remember();
+            } else {
+                // Notifications are off: the note waits in the window until
+                // the user closes it (remembered then).
+                let _ = app.emit("hud://update-available", version);
+            }
+        }
+    }
+}
+
+/// The note in the window was closed, or its button pressed.
+#[tauri::command]
+fn dismiss_update_notice(app: AppHandle, version: String) {
+    if let Some(f) = told_file(&app) {
+        if let Err(e) = update_notice::save_told(&f, &version) {
+            eprintln!("update notice: {e}");
+        }
+    }
+}
+
+/// The note's button. The address is fixed here; the window cannot open others.
+#[tauri::command]
+fn open_download_page() {
+    let ja = japanese();
+    std::thread::spawn(move || update_notice::open_page(ja));
 }
 
 /// "Start with Windows" in the settings menu. The registry is the only record,
@@ -308,6 +374,7 @@ pub fn run() {
             let control = device::spawn(handle.clone(), shared.clone(), target.clone());
             let pointer_tx = control.clone();
             let emitter = handle.clone();
+            let notice_app = handle.clone();
             pointer::spawn(
                 target,
                 Box::new(move |event| match event {
@@ -334,7 +401,8 @@ pub fn run() {
                 click_through: AtomicBool::new(false),
                 highlight: AtomicBool::new(false),
                 paused: AtomicBool::new(false),
-                update_check: Mutex::new(update_check::spawn()),
+                update_check: Mutex::new(update_check::spawn(move |version| tell_update(&notice_app, version))),
+                update_on: AtomicBool::new(false),
             });
             build_tray(&handle)?;
             Ok(())
@@ -363,7 +431,9 @@ pub fn run() {
             set_highlight,
             autostart_enabled,
             set_autostart,
-            set_update_check
+            set_update_check,
+            dismiss_update_notice,
+            open_download_page
         ])
         .run(tauri::generate_context!())
         .expect("error while running CoCoKey");

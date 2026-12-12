@@ -2,8 +2,9 @@
 //! the app keeps running, ask the update server whether a newer version exists.
 //!
 //! The request carries only what is in its address (the version, the OS and the
-//! CPU type) and a User-Agent made of the same three. The answer is not used yet,
-//! and a failure is never shown: the HUD works the same with or without it.
+//! CPU type) and a User-Agent made of the same three. Of the answer only the
+//! version number is read, to tell the user a newer one is out (update_notice.rs).
+//! A failure is never shown: the HUD works the same with or without it.
 //!
 //! The day is counted on the wall clock, not by summing sleeps, so a PC that was
 //! asleep for a day checks within a minute of waking up.
@@ -25,6 +26,43 @@ pub const RETRY: Duration = Duration::from_secs(15 * 60);
 pub const TICK: Duration = Duration::from_secs(60);
 /// Give up on a request after this long.
 const TIMEOUT: Duration = Duration::from_secs(10);
+/// Read no more of an answer than this; the version is near the start.
+const BODY_MAX: u64 = 64 * 1024;
+
+/// What the update server said.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Answer {
+    /// No answer (no network, timed out): ask again soon.
+    Unreached,
+    /// An answer, with no newer version in it (204, an error status, or a
+    /// version that is not newer).
+    Current,
+    /// A newer version than this one is out.
+    Newer(String),
+}
+
+/// `MAJOR.MINOR.PATCH`, digits only. Anything else (a pre-release, a very long
+/// text) is not a version the user is told about.
+pub fn parse_version(v: &str) -> Option<(u32, u32, u32)> {
+    fn part(p: Option<&str>) -> Option<u32> {
+        let p = p?;
+        if p.is_empty() || p.len() > 9 || !p.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        p.parse().ok()
+    }
+    let mut it = v.split('.');
+    let version = (part(it.next())?, part(it.next())?, part(it.next())?);
+    it.next().is_none().then_some(version)
+}
+
+/// The version named in a 200 answer (`{"version": "0.2.0", ...}`), when it is
+/// newer than `mine`.
+pub fn newer_in(body: &str, mine: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    let v = value.get("version")?.as_str()?;
+    (parse_version(v)? > parse_version(mine)?).then(|| v.to_string())
+}
 
 pub fn url(version: &str) -> String {
     format!("{ENDPOINT}/{}/{}/{version}", std::env::consts::OS, std::env::consts::ARCH)
@@ -82,21 +120,28 @@ impl Plan {
     }
 }
 
-/// Sends one request. Returns whether the server answered.
+/// Sends one request.
 pub trait Check {
-    fn check(&self, url: &str, agent: &str) -> bool;
+    fn check(&self, url: &str, agent: &str) -> Answer;
 }
 
 pub struct Http;
 
 impl Check for Http {
-    fn check(&self, url: &str, agent: &str) -> bool {
+    fn check(&self, url: &str, agent: &str) -> Answer {
+        use std::io::Read;
         let agent = ureq::AgentBuilder::new().timeout(TIMEOUT).user_agent(agent).build();
         match agent.get(url).call() {
-            Ok(_) => true,
+            Ok(response) if response.status() == 200 => {
+                let mut body = String::new();
+                // A broken or cut answer still counts as an answer.
+                let _ = response.into_reader().take(BODY_MAX).read_to_string(&mut body);
+                newer_in(&body, VERSION).map_or(Answer::Current, Answer::Newer)
+            }
+            Ok(_) => Answer::Current,
             // An error status is still an answer; asking again soon would not change it.
-            Err(ureq::Error::Status(..)) => true,
-            Err(ureq::Error::Transport(_)) => false,
+            Err(ureq::Error::Status(..)) => Answer::Current,
+            Err(ureq::Error::Transport(_)) => Answer::Unreached,
         }
     }
 }
@@ -124,13 +169,18 @@ impl Wake for Channel {
     }
 }
 
-pub fn run(wake: &mut impl Wake, check: &impl Check) {
+/// `newer` hears of every answer that names a newer version (each day it is
+/// out); telling the user only once is its job.
+pub fn run(wake: &mut impl Wake, check: &impl Check, newer: &mut impl FnMut(&str)) {
     let mut plan = Plan::new(wake.now());
     let (url, agent) = (url(VERSION), user_agent(VERSION));
     loop {
         if plan.due(wake.now()) {
-            let reached = check.check(&url, &agent);
-            plan.done(wake.now(), reached);
+            let answer = check.check(&url, &agent);
+            plan.done(wake.now(), answer != Answer::Unreached);
+            if let Answer::Newer(version) = &answer {
+                newer(version);
+            }
         }
         match wake.wait(plan.wait(wake.now())) {
             Ok(Some(on)) => plan.set_enabled(on),
@@ -142,11 +192,12 @@ pub fn run(wake: &mut impl Wake, check: &impl Check) {
 
 /// Starts the loop on its own thread (never the keyboard's, so a slow network
 /// cannot hold up the HUD). Send the setting through the returned channel.
-pub fn spawn() -> std::sync::mpsc::Sender<bool> {
+/// `newer` runs on that thread.
+pub fn spawn(mut newer: impl FnMut(&str) + Send + 'static) -> std::sync::mpsc::Sender<bool> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .name("update-check".into())
-        .spawn(move || run(&mut Channel(rx), &Http))
+        .spawn(move || run(&mut Channel(rx), &Http, &mut newer))
         .ok();
     tx
 }
@@ -209,32 +260,43 @@ mod tests {
     struct FakeCheck {
         now: Rc<Cell<SystemTime>>,
         at: RefCell<Vec<SystemTime>>,
-        answers: Vec<bool>,
+        answers: Vec<Answer>,
     }
 
     impl Check for FakeCheck {
-        fn check(&self, url: &str, agent: &str) -> bool {
+        fn check(&self, url: &str, agent: &str) -> Answer {
             assert_eq!(url, super::url(VERSION));
             assert_eq!(agent, user_agent(VERSION));
             let n = self.at.borrow().len();
             self.at.borrow_mut().push(self.now.get());
-            *self.answers.get(n).or(self.answers.last()).unwrap()
+            self.answers.get(n).or(self.answers.last()).unwrap().clone()
         }
     }
 
-    /// Runs the loop on the fake clock and returns when the requests went out,
-    /// as time since start-up.
-    fn simulate(script: Vec<(Duration, Event)>, end: Duration, answers: Vec<bool>) -> Vec<Duration> {
+    /// Runs the loop on the fake clock. Returns when the requests went out, and
+    /// when the loop passed on a newer version (and which), as time since start-up.
+    fn simulate_answers(
+        script: Vec<(Duration, Event)>,
+        end: Duration,
+        answers: Vec<Answer>,
+    ) -> (Vec<Duration>, Vec<(Duration, String)>) {
         let now = Rc::new(Cell::new(T0));
         let mut wake = FakeWake {
             now: now.clone(),
             end: T0 + end,
             script: script.into_iter().map(|(d, e)| (T0 + d, e)).collect(),
         };
-        let check = FakeCheck { now, at: RefCell::new(Vec::new()), answers };
-        run(&mut wake, &check);
+        let check = FakeCheck { now: now.clone(), at: RefCell::new(Vec::new()), answers };
+        let mut told = Vec::new();
+        run(&mut wake, &check, &mut |v: &str| told.push((now.get().duration_since(T0).unwrap(), v.to_string())));
         let at = check.at.borrow().iter().map(|t| t.duration_since(T0).unwrap()).collect();
-        at
+        (at, told)
+    }
+
+    /// `true` = the server answered (nothing newer), `false` = not reached.
+    fn simulate(script: Vec<(Duration, Event)>, end: Duration, answers: Vec<bool>) -> Vec<Duration> {
+        let answers = answers.into_iter().map(|a| if a { Answer::Current } else { Answer::Unreached }).collect();
+        simulate_answers(script, end, answers).0
     }
 
     /// The window says "on" right after start-up.
@@ -357,9 +419,57 @@ mod tests {
         assert_eq!(pkg["version"], VERSION, "package.json and Cargo.toml disagree on the version");
     }
 
+    #[test]
+    fn a_newer_version_is_passed_on_each_day_it_is_named() {
+        let newer = Answer::Newer("0.2.0".into());
+        let (sent, told) = simulate_answers(on_at_start(), 48 * H + Duration::from_secs(30), vec![newer]);
+        assert_eq!(sent.len(), 3);
+        // Telling the user once is the notice's job; the loop passes on every answer.
+        let at: Vec<Duration> = told.iter().map(|(d, _)| *d).collect();
+        assert_eq!(at, sent);
+        assert!(told.iter().all(|(_, v)| v == "0.2.0"));
+    }
+
+    #[test]
+    fn nothing_is_passed_on_without_a_newer_version() {
+        let (sent, told) =
+            simulate_answers(on_at_start(), 30 * H, vec![Answer::Unreached, Answer::Current, Answer::Current]);
+        assert_eq!(sent, vec![FIRST_DELAY, FIRST_DELAY + RETRY, FIRST_DELAY + RETRY + 24 * H]);
+        assert!(told.is_empty(), "{told:?}");
+    }
+
+    #[test]
+    fn a_newer_version_counts_as_an_answer() {
+        // Treating it as "not reached" would ask again every 15 minutes.
+        let (sent, _) = simulate_answers(on_at_start(), 2 * H, vec![Answer::Newer("0.2.0".into())]);
+        assert_eq!(sent, vec![FIRST_DELAY]);
+    }
+
+    #[test]
+    fn only_a_plain_newer_version_is_taken_from_the_answer() {
+        let body = |v: &str| format!(r#"{{"version":"{v}","pub_date":"2026-12-12T00:00:00Z","platforms":{{}}}}"#);
+        assert_eq!(newer_in(&body("0.2.0"), "0.1.0"), Some("0.2.0".into()));
+        assert_eq!(newer_in(&body("1.0.0"), "0.9.9"), Some("1.0.0".into()));
+        // Numbers, not text: 0.10.0 is newer than 0.9.0.
+        assert_eq!(newer_in(&body("0.10.0"), "0.9.0"), Some("0.10.0".into()));
+        for same_or_older in ["0.1.0", "0.0.9"] {
+            assert_eq!(newer_in(&body(same_or_older), "0.1.0"), None, "{same_or_older}");
+        }
+        for odd in ["0.2", "0.2.0.1", "0.2.0-beta", "v0.2.0", " 0.2.0", "0.2.x", "1234567890.0.0", "", "<b>9.9.9</b>"] {
+            assert_eq!(newer_in(&body(odd), "0.1.0"), None, "{odd:?}");
+        }
+        for broken in ["", "{}", "[]", "not json", r#"{"version":2}"#, r#"{"version":null}"#] {
+            assert_eq!(newer_in(broken, "0.1.0"), None, "{broken:?}");
+        }
+    }
+
     /// A one-shot HTTP server on 127.0.0.1 that answers with `status` and
     /// returns the request it received.
     fn serve_once(status: &'static str) -> (String, std::thread::JoinHandle<String>) {
+        serve_once_with(status, "")
+    }
+
+    fn serve_once_with(status: &'static str, body: &'static str) -> (String, std::thread::JoinHandle<String>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let handle = std::thread::spawn(move || {
@@ -374,7 +484,9 @@ mod tests {
                 }
                 buf.extend_from_slice(&chunk[..n]);
             }
-            let _ = s.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes());
+            let _ = s.write_all(
+                format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes(),
+            );
             String::from_utf8_lossy(&buf).into_owned()
         });
         (format!("http://{addr}/api/v1/updates/cocokey/windows/x86_64/{VERSION}"), handle)
@@ -383,7 +495,7 @@ mod tests {
     #[test]
     fn the_request_carries_only_the_address_and_the_user_agent() {
         let (url, server) = serve_once("204 No Content");
-        assert!(Http.check(&url, &user_agent(VERSION)));
+        assert_eq!(Http.check(&url, &user_agent(VERSION)), Answer::Current);
         let request = server.join().unwrap();
         let mut lines = request.lines();
         assert_eq!(lines.next(), Some(format!("GET /api/v1/updates/cocokey/windows/x86_64/{VERSION} HTTP/1.1").as_str()));
@@ -403,7 +515,7 @@ mod tests {
     #[test]
     fn an_error_status_counts_as_an_answer() {
         let (url, server) = serve_once("404 Not Found");
-        assert!(Http.check(&url, &user_agent(VERSION)));
+        assert_eq!(Http.check(&url, &user_agent(VERSION)), Answer::Current);
         server.join().unwrap();
     }
 
@@ -411,13 +523,46 @@ mod tests {
     fn no_server_is_a_failure_to_try_again() {
         // Bind and drop: nothing listens on this port any more.
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        assert!(!Http.check(&format!("http://127.0.0.1:{port}/x"), &user_agent(VERSION)));
+        assert_eq!(Http.check(&format!("http://127.0.0.1:{port}/x"), &user_agent(VERSION)), Answer::Unreached);
+    }
+
+    #[test]
+    fn a_200_answer_with_a_newer_version_is_read() {
+        // The shape the server sends for Capture Core (a Tauri update manifest);
+        // only "version" is read.
+        let (url, server) = serve_once_with(
+            "200 OK",
+            r#"{"version":"99.0.0","pub_date":"2026-12-12T00:00:00.000Z","platforms":{"windows-x86_64":{"signature":"x","url":"https://example.invalid/setup.exe"}}}"#,
+        );
+        assert_eq!(Http.check(&url, &user_agent(VERSION)), Answer::Newer("99.0.0".into()));
+        server.join().unwrap();
+        // The smallest answer the server could send for CoCoKey.
+        let (url, server) = serve_once_with("200 OK", r#"{"version":"99.0.0"}"#);
+        assert_eq!(Http.check(&url, &user_agent(VERSION)), Answer::Newer("99.0.0".into()));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_200_answer_without_a_newer_version_is_current() {
+        let current: &'static str = format!(r#"{{"version":"{VERSION}"}}"#).leak();
+        for body in [current, r#"{"version":"0.0.1"}"#, "not json", ""] {
+            let (url, server) = serve_once_with("200 OK", body);
+            assert_eq!(Http.check(&url, &user_agent(VERSION)), Answer::Current, "{body:?}");
+            server.join().unwrap();
+        }
+        // A version in an error answer is not read.
+        let (url, server) = serve_once_with("500 Internal Server Error", r#"{"version":"99.0.0"}"#);
+        assert_eq!(Http.check(&url, &user_agent(VERSION)), Answer::Current);
+        server.join().unwrap();
     }
 
     #[test]
     fn the_check_runs_on_its_own_thread_and_the_window_switches_it() {
         let lib: String = include_str!("lib.rs").split_whitespace().collect();
-        assert!(lib.contains("update_check:Mutex::new(update_check::spawn()),"), "the loop is not started");
+        assert!(
+            lib.contains("update_check:Mutex::new(update_check::spawn(move|version|tell_update(&notice_app,version))),"),
+            "the loop is not started"
+        );
         assert!(lib.contains("fnset_update_check(app:AppHandle,enabled:bool){"), "no command for the setting");
         assert!(lib.contains("app.state::<AppState>().update_check.lock().unwrap().send(enabled);"), "the setting does not reach the loop");
         let handlers = lib.split("generate_handler![").nth(1).unwrap().split(']').next().unwrap();
