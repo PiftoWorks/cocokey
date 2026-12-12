@@ -123,7 +123,10 @@ CoCoKey talks to the keyboard over the VIA raw HID interface
   `api.piftoworks.com` whether a newer version exists. The request carries only
   the CoCoKey version, the OS and the CPU type (for example `0.1.0`, `windows`,
   `x86_64`); nothing about your keyboard or what you type is sent. Turn
-  **Check for updates** off in the settings to stop it.
+  **Check for updates** off in the settings to stop it. When a newer version
+  is out, CoCoKey shows it once, in its window or as a Windows notification
+  while the window is hidden; clicking it opens the download page. Nothing is
+  downloaded or installed by itself.
 - When a VIA keyboard's layout definition is not on the PC yet, CoCoKey
   downloads it from VIA's public catalog (`usevia.app`) by the keyboard's USB id.
 - Nothing else is sent.
@@ -201,6 +204,8 @@ CoCoKey（ココキー）は、キーボードがいまどのレイヤーにい�
 - 起動時と起動中の 1 日 1 回、新しいバージョンがあるかを `api.piftoworks.com` に問い合わせます。
   送るのは CoCoKey のバージョンと OS・CPU の種類（例: `0.1.0`・`windows`・`x86_64`）だけです。
   キーボードの情報や入力した内容は送りません。設定の「更新の確認」をオフにすると問い合わせません。
+  新しいバージョンが出ると、ウィンドウの中か Windows の通知で 1 回だけ表示します。
+  押すとダウンロードページを開きます。ダウンロードやインストールを勝手に行うことはありません。
 - VIA のキーボードの配置データが PC にないときは、VIA の公開カタログ（`usevia.app`）から
   USB の ID で取得します。
 - ほかには何も送りません。
