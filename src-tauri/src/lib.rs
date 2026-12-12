@@ -7,6 +7,7 @@ mod keycode;
 mod notices;
 mod pointer;
 mod protocol;
+mod update_check;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
@@ -28,6 +29,8 @@ struct AppState {
     highlight: AtomicBool,
     /// Paused by the user; keeps the tray item's name right.
     paused: AtomicBool,
+    /// "Check for updates" in the settings menu; the window saves the choice.
+    update_check: Mutex<Sender<bool>>,
 }
 
 #[derive(serde::Serialize)]
@@ -114,6 +117,13 @@ fn set_highlight(app: AppHandle, enabled: bool) {
 fn apply_highlight(app: &AppHandle, enabled: bool) {
     app.state::<AppState>().highlight.store(enabled, Ordering::Relaxed);
     let _ = app.emit("hud://highlight", enabled);
+}
+
+/// Sent by the window at start-up and whenever the settings menu switches
+/// "Check for updates". Nothing is sent to the server before this arrives.
+#[tauri::command]
+fn set_update_check(app: AppHandle, enabled: bool) {
+    let _ = app.state::<AppState>().update_check.lock().unwrap().send(enabled);
 }
 
 /// "Start with Windows" in the settings menu. The registry is the only record,
@@ -324,6 +334,7 @@ pub fn run() {
                 click_through: AtomicBool::new(false),
                 highlight: AtomicBool::new(false),
                 paused: AtomicBool::new(false),
+                update_check: Mutex::new(update_check::spawn()),
             });
             build_tray(&handle)?;
             Ok(())
@@ -351,7 +362,8 @@ pub fn run() {
             set_click_through,
             set_highlight,
             autostart_enabled,
-            set_autostart
+            set_autostart,
+            set_update_check
         ])
         .run(tauri::generate_context!())
         .expect("error while running CoCoKey");
