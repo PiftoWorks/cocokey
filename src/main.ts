@@ -16,6 +16,7 @@ import { renderBoard, type KeyView, type Part } from "./render";
 import { createStore } from "./settings";
 import { standardLabel, standardLayout, type StandardKind, type StandardLayout } from "./standard";
 import { applyStop, stopReason, type StopReason } from "./stopped";
+import { readUpdateCheck, saveUpdateCheck, sendUpdateCheck } from "./update-check";
 
 interface DeviceInfo {
   path: string;
@@ -140,6 +141,8 @@ let boardUnits = 7;
 let keyOpacity = store.get("keyOpacity", 1);
 /** Dim the board and light up only the pressed keys. */
 let highlight = readHighlight(store);
+/** "Check for updates". The app sends nothing until it is told this. */
+let updateCheck = readUpdateCheck(store);
 /** "Start with Windows". Kept by the app side, not in the window's storage. */
 const callApp: Call = (cmd, args) => invoke(cmd, args);
 const autostart = new AutostartSwitch(callApp, showAutostart);
@@ -585,7 +588,8 @@ function buildMenu() {
     ${item("fit", t("menu.fit"))}
     ${item("click", t("menu.click"), "hint.click")}
     ${item("hide", t("menu.hide"), "hint.hide")}
-    ${toggle("m-autostart", autostart.state === true, t("menu.autostart"))}`;
+    ${toggle("m-autostart", autostart.state === true, t("menu.autostart"))}
+    ${toggle("m-update", updateCheck, t("menu.updateCheck"))}`;
   // Filled part of the sliders.
   for (const r of menu.querySelectorAll<HTMLInputElement>('input[type="range"]')) {
     const fill = () => r.style.setProperty("--val", `${((+r.value - +r.min) / (+r.max - +r.min)) * 100}%`);
@@ -654,6 +658,11 @@ function buildMenu() {
   const start = $("m-autostart") as HTMLInputElement;
   start.onchange = () => void autostart.change(start.checked);
   showAutostart(autostart.state, autostart.busy);
+  ($("m-update") as HTMLInputElement).onchange = (e) => {
+    updateCheck = (e.target as HTMLInputElement).checked;
+    saveUpdateCheck(store, updateCheck);
+    void sendUpdateCheck(invoke, updateCheck);
+  };
 }
 
 /** "Start with Windows": show the state read from the app side. While it
@@ -1133,6 +1142,7 @@ async function main() {
   });
   // Only the tray check mark depends on this; never hold up start-up for it.
   invoke("set_highlight", { enabled: highlight }).catch(() => {});
+  void sendUpdateCheck(invoke, updateCheck);
   await getCurrentWebview().onDragDropEvent(async (e) => {
     if (e.payload.type !== "drop") return;
     const file = e.payload.paths.find((p) => p.toLowerCase().endsWith(".json"));
