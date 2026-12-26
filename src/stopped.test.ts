@@ -3,7 +3,7 @@ import { beforeAll, describe, expect, it, vi } from "vitest";
 // The words depend on the PC's language: pin English here.
 vi.hoisted(() => vi.stubGlobal("navigator", { language: "en-US" }));
 
-import { applyStop, plateHtml, STOP_CLASS, stopReason, type StopInput, type StopView } from "./stopped";
+import { applyStop, plateHtml, standardStop, STOP_CLASS, stopReason, type StopInput, type StopView } from "./stopped";
 
 let css = "", html = "", mainTs = "", i18n = "";
 beforeAll(async () => {
@@ -69,6 +69,20 @@ describe("why the board is stopped", () => {
     expect(stopReason({ ...resumed, paused: false, notice: "disconnected" })).toBe("offline");
     expect(stopReason({ ...resumed, notice: "configurator-running" })).toBe("vial");
     expect(stopReason({ ...resumed, connected: true, cached: false, notice: "matrix-locked" })).toBe("locked");
+  });
+});
+
+describe("while the standard keyboard is shown", () => {
+  it("still says that tracking is stopped", () => {
+    expect(standardStop(stopReason(away(sent.vialHeldBack)))).toBe("vial");
+    expect(standardStop(stopReason(live(sent.locked)))).toBe("locked");
+    expect(standardStop(stopReason(away(sent.userPaused)))).toBe("paused");
+  });
+
+  it("does not cover the board when there is no keyboard to track", () => {
+    expect(standardStop(stopReason(away(sent.unplugged)))).toBeNull();
+    expect(standardStop(stopReason(away(sent.neverConnected, false)))).toBeNull();
+    expect(standardStop(stopReason(live(sent.following)))).toBeNull();
   });
 });
 
@@ -200,9 +214,10 @@ describe("wired into the window", () => {
     // `cached` is what setKeyboard(null) set when it fell back to the last keymap.
     expect(mainTs).toContain("const stop = stopReason({ connected: st.connected, cached, paused: st.paused, notice: st.notice, connectingUntil });");
     expect(mainTs).toContain("showStop(stop, preview !== null || editingParts);");
-    // The macro list and the standard keyboard are not the tracked board.
+    // The macro list is not a board.
     expect(mainTs).toMatch(/if \(macroView\) \{\s*showStop\(null\);\s*renderMacroView\(\);/);
-    expect(mainTs).toMatch(/if \(standard\) \{\s*showStop\(null\);\s*renderStandard\(glow\);/);
+    // The badge comes after renderStandard, which writes its own.
+    expect(mainTs).toMatch(/const shownStop = standardStop\(stop\);\s*showStop\(shownStop\);\s*renderStandard\(glow\);\s*if \(shownStop\) showStopBadge\(\);/);
   });
 
   it("shows the plate instead of the empty-board text, and the badge in both cases", () => {

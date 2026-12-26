@@ -15,7 +15,7 @@ import { describeMacro, parseMacros } from "./macros";
 import { renderBoard, type KeyView, type Part } from "./render";
 import { createStore } from "./settings";
 import { standardLabel, standardLayout, type StandardKind, type StandardLayout } from "./standard";
-import { applyStop, stopReason, type StopReason } from "./stopped";
+import { applyStop, standardStop, stopReason, type StopReason } from "./stopped";
 import { noteToShow, readUpdateCheck, saveUpdateCheck, sendUpdateCheck } from "./update-check";
 
 interface DeviceInfo {
@@ -325,13 +325,15 @@ function render() {
   if (listView && !listHasRoom()) toggleListView(false);
   renderList(listView && !standard && !!kb && !!layout && !awaitingDefinition());
   const glow = applyGlow(standard);
-  if (standard) {
-    showStop(null);
-    renderStandard(glow);
-    return;
-  }
   // Locked, paused, Vial open or not connected: said on the board itself.
   const stop = stopReason({ connected: st.connected, cached, paused: st.paused, notice: st.notice, connectingUntil });
+  if (standard) {
+    const shownStop = standardStop(stop);
+    showStop(shownStop);
+    renderStandard(glow);
+    if (shownStop) showStopBadge();
+    return;
+  }
   showStop(stop, preview !== null || editingParts);
   const empty = $("empty");
   $("switches").hidden = !kb;

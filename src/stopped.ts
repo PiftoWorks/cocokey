@@ -38,6 +38,14 @@ export function stopReason(i: StopInput): StopReason | null {
   return null;
 }
 
+/**
+ * The same, while the standard keyboard is shown. It also stands in for
+ * keyboards the app cannot track, so having none connected is not a stop there.
+ */
+export function standardStop(reason: StopReason | null): StopReason | null {
+  return reason === "offline" || reason === "connecting" ? null : reason;
+}
+
 const esc = (s: string) => s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]!);
 
 /** What the plate says for each reason. */

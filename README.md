@@ -73,7 +73,7 @@ Start CoCoKey and connect the keyboard; it is picked up automatically.
 | Settings | `⋯` button |
 | Dim the board and light up only the keys you press | **Highlight pressed keys** in the settings or the tray icon menu |
 | Open CoCoKey when you sign in to Windows | **Start with Windows** in the settings (off at first) |
-| Click-through, pause, reload, quit | tray icon menu |
+| Click-through, pause, reload, restart, quit | tray icon menu |
 
 Vial and CoCoKey share the same USB interface, and every reply on it reaches
 every program that has it open. CoCoKey therefore stops talking to the

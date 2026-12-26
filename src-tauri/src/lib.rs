@@ -324,10 +324,11 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let reload = MenuItem::with_id(app, "reload", t("キー配列を読み直す", "Reload keymap"), true, None::<&str>)?;
     let reset = MenuItem::with_id(app, "reset", t("レイヤーを初期状態に戻す", "Reset layer state"), true, None::<&str>)?;
     let licenses = MenuItem::with_id(app, "notices", t("ライセンス", "Licenses"), true, None::<&str>)?;
+    let restart = MenuItem::with_id(app, "restart", t("再起動", "Restart"), true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", t("終了", "Quit"), true, None::<&str>)?;
     let sep = PredefinedMenuItem::separator(app)?;
     let sep2 = PredefinedMenuItem::separator(app)?;
-    let menu = Menu::with_items(app, &[&show, &click, &highlight, &sep, &pause, &reload, &reset, &sep2, &licenses, &quit])?;
+    let menu = Menu::with_items(app, &[&show, &click, &highlight, &sep, &pause, &reload, &reset, &sep2, &licenses, &restart, &quit])?;
 
     let click_item = click.clone();
     let highlight_item = highlight.clone();
@@ -360,6 +361,9 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
             "reload" => send(app, Control::Reload),
             "reset" => send(app, Control::Reset),
             "notices" => notices::open(app),
+            // Through the normal exit: it saves the window position and releases the
+            // single-instance lock, so the new copy is not taken for a second launch.
+            "restart" => app.request_restart(),
             "quit" => app.exit(0),
             _ => {}
         });
